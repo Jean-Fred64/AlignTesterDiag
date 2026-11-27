@@ -24,6 +24,7 @@ use std::{
 
 mod app;
 mod audio;
+mod backend;
 mod hw;
 mod ui;
 
@@ -56,6 +57,7 @@ Options:
   -s, --step <single|double> Select step mode (single 1:1 for 96/135 TPI | double 2:1 for 48 TPI) [default: single]
       --double-step          Alias for --step double
       --port <PORT>          Serial port connected to Greaseweazle
+      --pauline <IP[:PORT]>  Connect to Pauline DE10-Nano over UDP (default port: 9000)
   -h, --help                 Print help information
   -v, -V, --version          Print version information
 "#,
@@ -213,6 +215,12 @@ pub fn parse_cli_args(args: &[String]) -> (Option<String>, u8, BusType, StepMode
             }
         } else if let Some(stripped) = arg.strip_prefix("--port=") {
             port = Some(stripped.to_string());
+        } else if arg == "--pauline" {
+            if i + 1 < args.len() {
+                i += 1;
+            }
+        } else if arg.starts_with("--pauline=") {
+            // Handled by parse_pauline_arg
         } else if !arg.starts_with('-') && port.is_none() {
             port = Some(arg.clone());
         }
@@ -228,6 +236,63 @@ pub fn parse_cli_args(args: &[String]) -> (Option<String>, u8, BusType, StepMode
     (port, drive_unit, bus_type, step_mode, preset)
 }
 
+/// Parses optional `--pauline <IP[:PORT]>` or `--pauline=<IP[:PORT]>` CLI argument.
+/// Appends default port `:9000` when no port is specified.
+pub fn parse_pauline_arg(args: &[String]) -> Option<String> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--pauline" {
+            if i + 1 < args.len() {
+                return Some(backend::pauline::normalize_pauline_addr(&args[i + 1]));
+            }
+        } else if let Some(stripped) = arg.strip_prefix("--pauline=") {
+            if !stripped.is_empty() {
+                return Some(backend::pauline::normalize_pauline_addr(stripped));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod pauline_cli_tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_pauline_arg_variants() {
+        let args_none = vec!["aligntester-diag".to_string(), "COM3".to_string()];
+        assert_eq!(parse_pauline_arg(&args_none), None);
+
+        let args_ip = vec![
+            "aligntester-diag".to_string(),
+            "--pauline".to_string(),
+            "192.168.1.28".to_string(),
+        ];
+        assert_eq!(
+            parse_pauline_arg(&args_ip),
+            Some("192.168.1.28:9000".to_string())
+        );
+        let (port, _, _, _, _) = parse_cli_args(&args_ip);
+        assert_eq!(port, None);
+
+        let args_ip_port = vec![
+            "aligntester-diag".to_string(),
+            "--pauline=192.168.1.28:9050".to_string(),
+            "-d".to_string(),
+            "1".to_string(),
+        ];
+        assert_eq!(
+            parse_pauline_arg(&args_ip_port),
+            Some("192.168.1.28:9050".to_string())
+        );
+        let (port2, unit, _, _, _) = parse_cli_args(&args_ip_port);
+        assert_eq!(port2, None);
+        assert_eq!(unit, 1);
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
     if handle_cli_help_or_version(&args) {
@@ -235,13 +300,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let (port_arg, initial_drive_unit, initial_bus_type, initial_step_mode, initial_preset) = parse_cli_args(&args);
+    let pauline_arg = parse_pauline_arg(&args);
 
     let (tx_cmd, rx_cmd) = unbounded::<HwCmd>();
     let (tx_status, rx_status) = unbounded::<DriveStatus>();
 
     let port_clone = port_arg.clone();
+    let pauline_clone = pauline_arg.clone();
     thread::spawn(move || {
-        hw_thread(tx_status, rx_cmd, port_clone, initial_drive_unit, initial_bus_type, initial_step_mode, initial_preset);
+        hw_thread(
+            tx_status,
+            rx_cmd,
+            port_clone,
+            pauline_clone,
+            initial_drive_unit,
+            initial_bus_type,
+            initial_step_mode,
+            initial_preset,
+        );
     });
 
     enable_raw_mode()?;
@@ -879,8 +955,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                     right_lines.push(Line::from(format_log_line(&status.log_msg)));
                 }
                 DisplayMode::None => {
+                    let is_pauline = status.port_name.starts_with("Pauline");
+                    let diag_banner = if is_pauline {
+                        "=== PAULINE FPGA HARDWARE DIAGNOSTICS ==="
+                    } else {
+                        "=== GREASEWEAZLE HARDWARE DIAGNOSTICS ==="
+                    };
+                    let conn_label = if status.connected {
+                        if is_pauline {
+                            "Connected (Pauline FPGA)"
+                        } else {
+                            "Connected (Greaseweazle v4.1)"
+                        }
+                    } else {
+                        "Searching..."
+                    };
                     right_lines.push(Line::from(Span::styled(
-                        "=== GREASEWEAZLE HARDWARE DIAGNOSTICS ===",
+                        diag_banner,
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
@@ -888,11 +979,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     right_lines.push(Line::from(""));
                     right_lines.push(Line::from(format!(
                         "Connection Status : {}",
-                        if status.connected {
-                            "Connected (Greaseweazle v4.1)"
-                        } else {
-                            "Searching..."
-                        }
+                        conn_label
                     )));
                     right_lines.push(Line::from(format!(
                         "Drive Selection   : {} ({})",

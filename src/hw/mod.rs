@@ -1,13 +1,23 @@
 use crossbeam_channel::{Receiver, Sender};
-use serialport::SerialPortType;
 use std::{
     collections::{HashMap, VecDeque},
-    io::{Read, Write},
     thread,
     time::{Duration, Instant},
 };
 use crate::app::DiagnosticPass;
 use crate::audio::{evaluate_alignment_audio_event, sound_worker, AudioEvent};
+use crate::backend::gw::{
+    ensure_unit_active, find_greaseweazle, gw_send, gw_send_raw, gw_send_raw_timeout,
+    gw_send_timeout, shutdown_drive,
+};
+pub use crate::backend::gw::{
+    gw_erase_flux, gw_read_flux, gw_set_motor, gw_write_flux, perform_motor_gated_seek,
+    query_write_protect,
+};
+use crate::backend::{
+    pauline::{pauline_step_delay_for_profile, PaulineBackend},
+    FloppyHardwareBackend,
+};
 
 pub mod format;
 pub mod fs;
@@ -343,379 +353,6 @@ pub enum HwCmd {
     CyclePreset,
     SetPreset(PresetProfile),
     Exit,
-}
-
-fn find_greaseweazle() -> Option<String> {
-    if let Ok(ports) = serialport::available_ports() {
-        for p in ports {
-            if let SerialPortType::UsbPort(info) = &p.port_type {
-                if info.vid == 0x1209 && (info.pid == 0x4d22 || info.pid == 0x4d69) {
-                    return Some(p.port_name);
-                }
-            }
-        }
-    }
-
-    for port in &["COM2", "COM10", "/dev/ttyACM0", "/dev/ttyS2"] {
-        if let Ok(mut p) = serialport::new(*port, 115_200)
-            .timeout(Duration::from_millis(100))
-            .open()
-        {
-            let _ = p.write_data_terminal_ready(true);
-            let _ = p.write_request_to_send(true);
-            return Some(port.to_string());
-        }
-    }
-
-    None
-}
-
-/// Reads exact number of bytes from serial port with non-blocking chunk reading and global timeout
-fn safe_read_exact(
-    port: &mut Box<dyn serialport::SerialPort>,
-    buf: &mut [u8],
-    timeout: Duration,
-) -> Result<(), std::io::Error> {
-    let start = Instant::now();
-    let mut total_read = 0;
-    while total_read < buf.len() {
-        if start.elapsed() > timeout {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "Timeout during safe_read_exact",
-            ));
-        }
-        match port.read(&mut buf[total_read..]) {
-            Ok(n) if n > 0 => total_read += n,
-            Ok(_) => thread::sleep(Duration::from_millis(1)),
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn gw_send_raw_timeout(
-    port: &mut Box<dyn serialport::SerialPort>,
-    cmd: &[u8],
-    extra_read: usize,
-    timeout: Duration,
-) -> Result<(u8, Vec<u8>), Box<dyn std::error::Error>> {
-    let _ = port.clear(serialport::ClearBuffer::Input);
-    port.write_all(cmd)?;
-    port.flush()?;
-    let mut ack = [0u8; 2];
-    safe_read_exact(port, &mut ack, timeout)?;
-
-    let mut extra = Vec::new();
-    if ack[1] == 0 && extra_read > 0 {
-        extra.resize(extra_read, 0u8);
-        safe_read_exact(port, &mut extra, timeout)?;
-    }
-
-    Ok((ack[1], extra))
-}
-
-fn gw_send_raw(
-    port: &mut Box<dyn serialport::SerialPort>,
-    cmd: &[u8],
-    extra_read: usize,
-) -> Result<(u8, Vec<u8>), Box<dyn std::error::Error>> {
-    gw_send_raw_timeout(port, cmd, extra_read, Duration::from_millis(ACK_GUARD_TIMEOUT_MS))
-}
-
-fn ensure_unit_active(
-    port: &mut Box<dyn serialport::SerialPort>,
-    bus_type: BusType,
-    unit: u8,
-    motor_on: bool,
-    head: u8,
-) {
-    let _ = gw_send_raw(port, &build_bus_type_packet(bus_type.opcode_val()), 0);
-    let _ = gw_send_raw(port, &build_select_packet(unit), 0);
-    let _ = gw_send_raw(port, &build_head_packet(head), 0);
-    if motor_on {
-        let _ = gw_send_raw(port, &build_motor_packet(unit, true), 0);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn gw_send_timeout(
-    port: &mut Box<dyn serialport::SerialPort>,
-    cmd: &[u8],
-    extra_read: usize,
-    bus_type: BusType,
-    unit: u8,
-    motor_on: bool,
-    head: u8,
-    timeout: Duration,
-) -> Result<(u8, Vec<u8>), Box<dyn std::error::Error>> {
-    let res = gw_send_raw_timeout(port, cmd, extra_read, timeout);
-    match res {
-        Ok((7, _)) => {
-            // Greaseweazle ACK_BUSY (code 7) -> wait 30 ms, ensure unit active, retry once
-            thread::sleep(Duration::from_millis(30));
-            ensure_unit_active(port, bus_type, unit, motor_on, head);
-            gw_send_raw_timeout(port, cmd, extra_read, timeout)
-        }
-        other => other,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn gw_send(
-    port: &mut Box<dyn serialport::SerialPort>,
-    cmd: &[u8],
-    extra_read: usize,
-    bus_type: BusType,
-    unit: u8,
-    motor_on: bool,
-    head: u8,
-) -> Result<(u8, Vec<u8>), Box<dyn std::error::Error>> {
-    gw_send_timeout(port, cmd, extra_read, bus_type, unit, motor_on, head, Duration::from_millis(ACK_GUARD_TIMEOUT_MS))
-}
-
-/// Performs a motor-gated seek operation.
-/// On 26-pin FFC drives (e.g. TEAC FD-05HG with adapter), the stepper motor driver IC is powered down
-/// when the spindle motor signal is negated. If motor_on is false, this helper momentarily asserts
-/// motor power, waits STEPPER_WAKEUP_DELAY_MS (15 ms) for electronic power stabilization, executes
-/// the seek, and then de-asserts motor power.
-/// If motor_on is already true (active modes like Analyze, ReadData, Live RPM), no extra packet or delay is added.
-#[allow(clippy::too_many_arguments)]
-pub fn perform_motor_gated_seek(
-    port: &mut Box<dyn serialport::SerialPort>,
-    bus_type: BusType,
-    unit: u8,
-    target_track: u8,
-    motor_on: bool,
-    head: u8,
-    timeout: Duration,
-) -> Result<(u8, Vec<u8>), Box<dyn std::error::Error>> {
-    let gated = !motor_on;
-    if gated {
-        let _ = gw_send_raw(port, &build_motor_packet(unit, true), 0);
-        thread::sleep(Duration::from_millis(STEPPER_WAKEUP_DELAY_MS));
-    }
-
-    let res = gw_send_timeout(
-        port,
-        &build_seek_packet(target_track),
-        0,
-        bus_type,
-        unit,
-        true,
-        head,
-        timeout,
-    );
-
-    if gated {
-        let _ = gw_send_raw(port, &build_motor_packet(unit, false), 0);
-    }
-
-    res
-}
-
-/// Queries Write Protect hardware pin (Pin 28 / /WRTPRT) via Greaseweazle Cmd::GetPin (0x14)
-/// Floppy pin 28 is active-low: 0 = asserted (write protected), 1 = negated (write enabled)
-pub fn query_write_protect(
-    port: &mut Box<dyn serialport::SerialPort>,
-    bus_type: BusType,
-    unit: u8,
-    motor_on: bool,
-    head: u8,
-) -> Option<bool> {
-    match gw_send_timeout(
-        port,
-        &build_get_pin_packet(28),
-        1,
-        bus_type,
-        unit,
-        motor_on,
-        head,
-        Duration::from_millis(ACK_GUARD_TIMEOUT_MS),
-    ) {
-        Ok((0, extra)) if !extra.is_empty() => Some(extra[0] == 0),
-        _ => None,
-    }
-}
-
-/// Sets spindle motor state on the specified drive unit.
-/// Purges incoming buffer before transmission and uses a 500ms ACK guard timeout.
-pub fn gw_set_motor(
-    port: &mut Box<dyn serialport::SerialPort>,
-    unit: u8,
-    motor_on: bool,
-) -> Result<(u8, Vec<u8>), Box<dyn std::error::Error>> {
-    let _ = port.clear(serialport::ClearBuffer::Input);
-    let state = if motor_on { 0x01 } else { 0x00 };
-    gw_send_raw_timeout(
-        port,
-        &[CMD_MOTOR, 0x04, unit, state],
-        0,
-        Duration::from_millis(ACK_GUARD_TIMEOUT_MS),
-    )
-}
-
-/// Reads raw flux stream directly from Greaseweazle via CMD_READ_FLUX (0x07) without intrusive pre-checks
-pub fn gw_read_flux(
-    port: &mut Box<dyn serialport::SerialPort>,
-    revs: u16,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let _ = port.clear(serialport::ClearBuffer::All);
-    let _ = port.set_timeout(Duration::from_millis(DEFAULT_SERIAL_TIMEOUT_MS));
-
-    let b_revs = revs.to_le_bytes();
-    let max_ticks: u32 = 72_000_000;
-    let b_ticks = max_ticks.to_le_bytes();
-    let read_cmd = [0x07, 0x08, b_ticks[0], b_ticks[1], b_ticks[2], b_ticks[3], b_revs[0], b_revs[1]];
-    port.write_all(&read_cmd)?;
-    port.flush()?;
-
-    let mut ack = [0u8; 2];
-    safe_read_exact(port, &mut ack, Duration::from_millis(DEFAULT_SERIAL_TIMEOUT_MS))?;
-
-    if ack[1] == 7 {
-        // Greaseweazle ACK_BUSY (code 7) -> wait 30 ms, retry once
-        thread::sleep(Duration::from_millis(30));
-        let _ = port.clear(serialport::ClearBuffer::All);
-        port.write_all(&read_cmd)?;
-        port.flush()?;
-        safe_read_exact(port, &mut ack, Duration::from_millis(DEFAULT_SERIAL_TIMEOUT_MS))?;
-    }
-
-    if ack[1] != 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut dat = Vec::with_capacity(131072);
-    let mut tmp_buf = [0u8; 4096];
-    let start = Instant::now();
-
-    // Standard serial timeout margin to never cut valid packets
-    while start.elapsed() < Duration::from_millis(DEFAULT_SERIAL_TIMEOUT_MS) {
-        match port.read(&mut tmp_buf) {
-            Ok(n) if n > 0 => {
-                dat.extend_from_slice(&tmp_buf[..n]);
-                if !dat.is_empty() && dat[dat.len() - 1] == 0 {
-                    break;
-                }
-            }
-            Ok(_) => thread::sleep(Duration::from_millis(1)),
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                if !dat.is_empty() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(_) => break,
-        }
-    }
-
-    // GetFluxStatus (0x09)
-    let _ = port.write_all(&[0x09, 0x02]);
-    let _ = port.flush();
-    let mut status_ack = [0u8; 2];
-    let _ = safe_read_exact(port, &mut status_ack, Duration::from_millis(50));
-
-    Ok(dat)
-}
-
-/// Erases raw flux stream directly from Greaseweazle via CMD_ERASE_FLUX (0x11)
-/// Operates in DC Erase mode (continuous write gate asserted without flux transitions) for specified ticks.
-pub fn gw_erase_flux(
-    port: &mut Box<dyn serialport::SerialPort>,
-    ticks: u32,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let _ = port.clear(serialport::ClearBuffer::All);
-    let _ = port.set_timeout(Duration::from_millis(DEFAULT_SERIAL_TIMEOUT_MS));
-
-    let erase_cmd = build_erase_flux_packet(ticks);
-    port.write_all(&erase_cmd)?;
-    port.flush()?;
-
-    let mut ack = [0u8; 2];
-    safe_read_exact(port, &mut ack, Duration::from_millis(DEFAULT_SERIAL_TIMEOUT_MS))?;
-
-    if ack[1] == ACK_WRPROT {
-        return Ok(false);
-    }
-    if ack[1] != ACK_OKAY {
-        return Err(format!("Greaseweazle erase flux command rejected with status 0x{:02X}", ack[1]).into());
-    }
-
-    // Wait for the physical erase duration (ticks @ 72 MHz) + margin
-    let erase_duration_ms = ((ticks as f64 / GW_SAMPLE_FREQ_HZ) * 1000.0).ceil() as u64;
-    thread::sleep(Duration::from_millis(erase_duration_ms + 10));
-
-    // Query GetFluxStatus (0x09) to confirm completion
-    let _ = port.write_all(&[0x09, 0x02]);
-    let _ = port.flush();
-    let mut status_ack = [0u8; 2];
-    let _ = safe_read_exact(port, &mut status_ack, Duration::from_millis(100));
-
-    Ok(status_ack[1] == ACK_OKAY || ack[1] == ACK_OKAY)
-}
-
-/// Writes raw flux stream directly to Greaseweazle via CMD_WRITE_FLUX (0x08)
-/// Synchronized to the physical index pulse if cue_at_index is true (PC/Atari/CPC),
-/// or written immediately / asynchronously if cue_at_index is false (AmigaDOS).
-pub fn gw_write_flux(
-    port: &mut Box<dyn serialport::SerialPort>,
-    flux_bytes: &[u8],
-    cue_at_index: bool,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let _ = port.clear(serialport::ClearBuffer::All);
-    let _ = port.set_timeout(Duration::from_millis(DEFAULT_SERIAL_TIMEOUT_MS));
-
-    let write_cmd = build_write_flux_packet(cue_at_index, false);
-    port.write_all(&write_cmd)?;
-    port.flush()?;
-
-    let mut ack = [0u8; 2];
-    safe_read_exact(port, &mut ack, Duration::from_millis(DEFAULT_SERIAL_TIMEOUT_MS))?;
-
-    if ack[1] == ACK_WRPROT {
-        return Ok(false); // Vraie protection matérielle
-    }
-    if ack[1] != ACK_OKAY {
-        return Err(format!("Greaseweazle write flux initial rejected (ACK 0x{:02X})", ack[1]).into());
-    }
-
-    // Stream flux data in 1024-byte chunks directly to port
-    for chunk in flux_bytes.chunks(1024) {
-        port.write_all(chunk)?;
-    }
-    port.flush()?;
-
-    // Read final write status ACK (at least 2500 ms timeout to allow full rotation)
-    let mut final_ack = [0u8; 2];
-    match safe_read_exact(port, &mut final_ack, Duration::from_millis(2500)) {
-        Ok(_) => {
-            if final_ack[1] == ACK_OKAY {
-                Ok(true)
-            } else {
-                Err(format!("Greaseweazle write completion error (ACK 0x{:02X})", final_ack[1]).into())
-            }
-        }
-        Err(e) => Err(format!("Greaseweazle write completion timeout: {}", e).into()),
-    }
-}
-
-fn shutdown_drive(port: &mut Box<dyn serialport::SerialPort>, unit: u8) {
-    // 1. SET_MOTOR OFF
-    let _ = gw_send_raw(port, &[0x06, 0x04, unit, 0x00], 0);
-    // 2. DESELECT_UNIT / RELEASE BUS
-    let _ = gw_send_raw(port, &[0x0C, 0x03, 0xFF], 0);
-    let _ = gw_send_raw(port, &[0x0D, 0x02], 0);
-    // 3. SET_BUS OFF / Tri-state buffer
-    let _ = gw_send_raw(port, &[0x0E, 0x03, 0x00], 0);
-    // Guarantee bytes physically leave UART buffer
-    let _ = port.flush();
-    // Lower control lines DTR / RTS
-    let _ = port.write_data_terminal_ready(false);
-    let _ = port.write_request_to_send(false);
 }
 
 fn decode_byte_word(w: u16) -> u8 {
@@ -2185,6 +1822,220 @@ pub fn update_revolution_progress(
     let _ = tx_status.send(status.clone());
 }
 
+fn decode_flux_to_track_diagnostic(
+    decoded_gw: DecodedGwFlux,
+    expected_cyl: u8,
+    status: &mut DriveStatus,
+    tx_status: &crossbeam_channel::Sender<DriveStatus>,
+) -> TrackAnalysisResult {
+    let instant_rpms =
+        calculate_rpm_from_index_timestamps(&decoded_gw.index_timestamps, 72_000_000.0);
+
+    let sample_rate = 72_000_000.0;
+    let (rev_time_ms, rpm_instant) = if decoded_gw.index_timestamps.len() >= 2 {
+        let idx_start = decoded_gw.index_timestamps[0];
+        let idx_end = decoded_gw.index_timestamps[1];
+        let delta = (idx_end.wrapping_sub(idx_start)) & 0x0FFF_FFFF;
+        let rev_ms = (delta as f64 / sample_rate) * 1000.0;
+        let rpm = if rev_ms > 0.0 {
+            60_000.0 / rev_ms
+        } else {
+            0.0
+        };
+        (rev_ms, if rpm > 0.0 { Some(rpm) } else { None })
+    } else if let Some((rpm, delta_ticks)) =
+        calculate_rpm_from_mfm_headers(&decoded_gw.flux)
+    {
+        let rev_ms = (delta_ticks as f64 / sample_rate) * 1000.0;
+        (rev_ms, Some(rpm as f64))
+    } else {
+        (200.0, None)
+    };
+
+    let jitter_pct = calculate_jitter_pct(&decoded_gw.index_timestamps);
+
+    if decoded_gw.flux.len() < 100 || decoded_gw.index_timestamps.is_empty() {
+        start_revolution_progress(status, tx_status, expected_cyl, status.head, 500, 18);
+        return TrackAnalysisResult {
+            has_disk: false,
+            bitrate: 500,
+            disk_format: status.disk_format,
+            preset: status.preset,
+            sector_count: 0,
+            sectors_known: false,
+            sectors: Vec::new(),
+            on_track_count: 0,
+            off_track_count: 0,
+            off_track_details: String::from("NONE"),
+            crc_err_count: 0,
+            alignment_pct: 0.0,
+            index_timestamps: decoded_gw.index_timestamps,
+            instant_rpms,
+            rev_time_ms,
+            rpm_instant,
+            jitter_pct,
+            gap0_us: None,
+            pll_quality_pct: None,
+            interleave: None,
+            read_status: DriveReadStatus::NoDiskOrNoIndex,
+        };
+    }
+
+    let flux = decoded_gw.flux;
+
+    // Unified fast-path decode pipeline based on format profile
+    let (detected_format, bitrate, clock, sectors) =
+        decode_track_flux(&flux, status.disk_format);
+    if status.disk_format == DiskFormat::AutoDetect
+        && detected_format != DiskFormat::AutoDetect
+    {
+        status.disk_format = detected_format;
+    }
+
+    let expected_ids = get_format_expected_sector_ids(status.disk_format, bitrate, &sectors);
+    let expected_count = expected_ids.len() as u8;
+    let sectors_known = !sectors.is_empty();
+    let sector_count = if sectors_known {
+        sectors.len() as u8
+    } else {
+        0
+    };
+
+    // 1. Initial state at start of revolution (0/expected_count)
+    start_revolution_progress(
+        status,
+        tx_status,
+        expected_cyl,
+        status.head,
+        bitrate,
+        expected_count,
+    );
+
+    // 2. Incremental progressive emission as each sector is validated at native CPU speed
+    if !sectors.is_empty() {
+        for (idx, sec) in sectors.iter().enumerate() {
+            update_revolution_progress(
+                status,
+                tx_status,
+                expected_cyl,
+                status.head,
+                bitrate,
+                expected_count,
+                idx + 1,
+                Some(sec),
+            );
+        }
+    }
+
+    let first_idx_pos = decoded_gw.index_flux_indices.first().copied().unwrap_or(0);
+    let flux_from_index = if first_idx_pos < flux.len() {
+        &flux[first_idx_pos..]
+    } else {
+        &flux[..]
+    };
+
+    let bits = pll_flux_to_mfm_bits(flux_from_index, clock);
+    let gap0_us = if status.disk_format == DiskFormat::AmigaDos {
+        const SYNC_32: [bool; 32] = [
+            false, true, false, false, false, true, false, false,
+            true, false, false, false, true, false, false, true,
+            false, true, false, false, false, true, false, false,
+            true, false, false, false, true, false, false, true,
+        ];
+        let first_sync_bit = bits.windows(32).position(|w| w == SYNC_32);
+        first_sync_bit.and_then(|b_idx| {
+            let raw_us = (b_idx as f64 * clock / 72.0).round() as u32;
+            get_valid_gap0(bitrate, raw_us)
+        })
+    } else {
+        let sync_48 = [
+            false, true, false, false, false, true, false, false, true, false, false,
+            false, true, false, false, true, false, true, false, false, false, true,
+            false, false, true, false, false, false, true, false, false, true, false,
+            true, false, false, false, true, false, false, true, false, false, false,
+            true, false, false, true,
+        ];
+        let first_idam_bit = bits.windows(48).position(|w| w == sync_48);
+        first_idam_bit.and_then(|b_idx| {
+            let raw_us = (b_idx as f64 * clock / 72.0).round() as u32;
+            get_valid_gap0(bitrate, raw_us)
+        })
+    };
+
+    let has_crc_errs = sectors.iter().any(|s| !s.crc_ok);
+    let pll_quality_pct = if !sectors.is_empty() {
+        Some(calculate_pll_quality_with_crc(&flux, clock, has_crc_errs))
+    } else {
+        None
+    };
+    let interleave = detect_interleave(&sectors, sector_count);
+
+    let mut on_track: u32 = 0;
+    let mut off_track: u32 = 0;
+    let mut crc_errs: u32 = 0;
+    let mut wrong_cylinders: HashMap<u8, u32> = HashMap::new();
+
+    for s in &sectors {
+        if !s.crc_ok {
+            crc_errs += 1;
+        }
+        if s.cyl == expected_cyl {
+            if s.crc_ok {
+                on_track += 1;
+            }
+        } else {
+            off_track += 1;
+            *wrong_cylinders.entry(s.cyl).or_insert(0) += 1;
+        }
+    }
+
+    let alignment_pct = if expected_count > 0 {
+        (on_track as f32 / expected_count as f32) * 100.0
+    } else {
+        0.0
+    };
+
+    let off_track_details = if off_track == 0 {
+        String::from("NONE (Perfect)")
+    } else if wrong_cylinders.len() == 1 && on_track == 0 {
+        if let Some((&cyl, _)) = wrong_cylinders.iter().next() {
+            format!("MISALIGNED T:{:02}", cyl)
+        } else {
+            String::from("MISALIGNED")
+        }
+    } else {
+        let mut parts = Vec::new();
+        for (cyl, cnt) in wrong_cylinders {
+            parts.push(format!("T{:02}: {} sect", cyl, cnt));
+        }
+        parts.join(", ")
+    };
+
+    TrackAnalysisResult {
+        has_disk: true,
+        bitrate,
+        disk_format: status.disk_format,
+        preset: status.preset,
+        sector_count,
+        sectors_known,
+        sectors,
+        on_track_count: on_track,
+        off_track_count: off_track,
+        off_track_details,
+        crc_err_count: crc_errs,
+        alignment_pct,
+        index_timestamps: decoded_gw.index_timestamps,
+        instant_rpms,
+        rev_time_ms,
+        rpm_instant,
+        jitter_pct,
+        gap0_us,
+        pll_quality_pct,
+        interleave,
+        read_status: DriveReadStatus::Ok,
+    }
+}
+
 fn read_and_decode_track_diagnostic(
     port: &mut Box<dyn serialport::SerialPort>,
     expected_cyl: u8,
@@ -2194,217 +2045,15 @@ fn read_and_decode_track_diagnostic(
     let pass_start = std::time::Instant::now();
 
     if let Ok(dat) = gw_read_flux(port, 3) {
-        if !dat.is_empty() {
+        if dat.len() >= 100 {
             let decoded_gw = decode_gw_flux_with_index(&dat);
-            let instant_rpms =
-                calculate_rpm_from_index_timestamps(&decoded_gw.index_timestamps, 72_000_000.0);
-
-            let sample_rate = 72_000_000.0;
-            let (rev_time_ms, rpm_instant) = if decoded_gw.index_timestamps.len() >= 2 {
-                let idx_start = decoded_gw.index_timestamps[0];
-                let idx_end = decoded_gw.index_timestamps[1];
-                let delta = (idx_end.wrapping_sub(idx_start)) & 0x0FFF_FFFF;
-                let rev_ms = (delta as f64 / sample_rate) * 1000.0;
-                let rpm = if rev_ms > 0.0 {
-                    60_000.0 / rev_ms
-                } else {
-                    0.0
-                };
-                (rev_ms, if rpm > 0.0 { Some(rpm) } else { None })
-            } else if let Some((rpm, delta_ticks)) =
-                calculate_rpm_from_mfm_headers(&decoded_gw.flux)
-            {
-                let rev_ms = (delta_ticks as f64 / sample_rate) * 1000.0;
-                (rev_ms, Some(rpm as f64))
-            } else {
-                (200.0, None)
-            };
-
-            let jitter_pct = calculate_jitter_pct(&decoded_gw.index_timestamps);
-
-            if dat.len() < 100
-                || decoded_gw.flux.len() < 100
-                || decoded_gw.index_timestamps.is_empty()
-            {
-                start_revolution_progress(status, tx_status, expected_cyl, status.head, 500, 18);
-                return TrackAnalysisResult {
-                    has_disk: false,
-                    bitrate: 500,
-                    disk_format: status.disk_format,
-                    preset: status.preset,
-                    sector_count: 0,
-                    sectors_known: false,
-                    sectors: Vec::new(),
-                    on_track_count: 0,
-                    off_track_count: 0,
-                    off_track_details: String::from("NONE"),
-                    crc_err_count: 0,
-                    alignment_pct: 0.0,
-                    index_timestamps: decoded_gw.index_timestamps,
-                    instant_rpms,
-                    rev_time_ms,
-                    rpm_instant,
-                    jitter_pct,
-                    gap0_us: None,
-                    pll_quality_pct: None,
-                    interleave: None,
-                    read_status: DriveReadStatus::NoDiskOrNoIndex,
-                };
-            }
-
-            let flux = decoded_gw.flux;
-
-            // Unified fast-path decode pipeline based on format profile
-            let (detected_format, bitrate, clock, sectors) =
-                decode_track_flux(&flux, status.disk_format);
-            if status.disk_format == DiskFormat::AutoDetect
-                && detected_format != DiskFormat::AutoDetect
-            {
-                status.disk_format = detected_format;
-            }
-
-            let expected_ids = get_format_expected_sector_ids(status.disk_format, bitrate, &sectors);
-            let expected_count = expected_ids.len() as u8;
-            let sectors_known = !sectors.is_empty();
-            let sector_count = if sectors_known {
-                sectors.len() as u8
-            } else {
-                0
-            };
-
-            // 1. Initial state at start of revolution (0/expected_count)
-            start_revolution_progress(
-                status,
-                tx_status,
-                expected_cyl,
-                status.head,
-                bitrate,
-                expected_count,
-            );
-
-            // 2. Incremental progressive emission as each sector is validated at native CPU speed
-            if !sectors.is_empty() {
-                for (idx, sec) in sectors.iter().enumerate() {
-                    update_revolution_progress(
-                        status,
-                        tx_status,
-                        expected_cyl,
-                        status.head,
-                        bitrate,
-                        expected_count,
-                        idx + 1,
-                        Some(sec),
-                    );
-                }
-            }
-
-            let first_idx_pos = decoded_gw.index_flux_indices.first().copied().unwrap_or(0);
-            let flux_from_index = if first_idx_pos < flux.len() {
-                &flux[first_idx_pos..]
-            } else {
-                &flux[..]
-            };
-
-            let bits = pll_flux_to_mfm_bits(flux_from_index, clock);
-            let gap0_us = if status.disk_format == DiskFormat::AmigaDos {
-                const SYNC_32: [bool; 32] = [
-                    false, true, false, false, false, true, false, false,
-                    true, false, false, false, true, false, false, true,
-                    false, true, false, false, false, true, false, false,
-                    true, false, false, false, true, false, false, true,
-                ];
-                let first_sync_bit = bits.windows(32).position(|w| w == SYNC_32);
-                first_sync_bit.and_then(|b_idx| {
-                    let raw_us = (b_idx as f64 * clock / 72.0).round() as u32;
-                    get_valid_gap0(bitrate, raw_us)
-                })
-            } else {
-                let sync_48 = [
-                    false, true, false, false, false, true, false, false, true, false, false,
-                    false, true, false, false, true, false, true, false, false, false, true,
-                    false, false, true, false, false, false, true, false, false, true, false,
-                    true, false, false, false, true, false, false, true, false, false, false,
-                    true, false, false, true,
-                ];
-                let first_idam_bit = bits.windows(48).position(|w| w == sync_48);
-                first_idam_bit.and_then(|b_idx| {
-                    let raw_us = (b_idx as f64 * clock / 72.0).round() as u32;
-                    get_valid_gap0(bitrate, raw_us)
-                })
-            };
-
-            let has_crc_errs = sectors.iter().any(|s| !s.crc_ok);
-            let pll_quality_pct = if !sectors.is_empty() {
-                Some(calculate_pll_quality_with_crc(&flux, clock, has_crc_errs))
-            } else {
-                None
-            };
-            let interleave = detect_interleave(&sectors, sector_count);
-
-            let mut on_track: u32 = 0;
-            let mut off_track: u32 = 0;
-            let mut crc_errs: u32 = 0;
-            let mut wrong_cylinders: HashMap<u8, u32> = HashMap::new();
-
-            for s in &sectors {
-                if !s.crc_ok {
-                    crc_errs += 1;
-                }
-                if s.cyl == expected_cyl {
-                    if s.crc_ok {
-                        on_track += 1;
-                    }
-                } else {
-                    off_track += 1;
-                    *wrong_cylinders.entry(s.cyl).or_insert(0) += 1;
-                }
-            }
-
-            let alignment_pct = if expected_count > 0 {
-                (on_track as f32 / expected_count as f32) * 100.0
-            } else {
-                0.0
-            };
-
-            let off_track_details = if off_track == 0 {
-                String::from("NONE (Perfect)")
-            } else if wrong_cylinders.len() == 1 && on_track == 0 {
-                if let Some((&cyl, _)) = wrong_cylinders.iter().next() {
-                    format!("MISALIGNED T:{:02}", cyl)
-                } else {
-                    String::from("MISALIGNED")
-                }
-            } else {
-                let mut parts = Vec::new();
-                for (cyl, cnt) in wrong_cylinders {
-                    parts.push(format!("T{:02}: {} sect", cyl, cnt));
-                }
-                parts.join(", ")
-            };
-
-            return TrackAnalysisResult {
-                has_disk: true,
-                bitrate,
-                disk_format: status.disk_format,
-                preset: status.preset,
-                sector_count,
-                sectors_known,
-                sectors,
-                on_track_count: on_track,
-                off_track_count: off_track,
-                off_track_details,
-                crc_err_count: crc_errs,
-                alignment_pct,
-                index_timestamps: decoded_gw.index_timestamps,
-                instant_rpms,
-                rev_time_ms,
-                rpm_instant,
-                jitter_pct,
-                gap0_us,
-                pll_quality_pct,
-                interleave,
-                read_status: DriveReadStatus::Ok,
-            };
+            return decode_flux_to_track_diagnostic(decoded_gw, expected_cyl, status, tx_status);
+        } else if !dat.is_empty() {
+            let decoded_gw = decode_gw_flux_with_index(&dat);
+            let mut res = decode_flux_to_track_diagnostic(decoded_gw, expected_cyl, status, tx_status);
+            res.has_disk = false;
+            res.read_status = DriveReadStatus::NoDiskOrNoIndex;
+            return res;
         }
     }
 
@@ -5076,10 +4725,955 @@ pub fn execute_erase_disk(
     true
 }
 
+fn handle_pauline_command(
+    backend: &mut PaulineBackend,
+    status: &mut DriveStatus,
+    cmd: HwCmd,
+    rx_cmd: &Receiver<HwCmd>,
+    tx_status: &Sender<DriveStatus>,
+) -> bool {
+    let mut should_exit = false;
+    match cmd {
+        HwCmd::Exit => {
+            should_exit = true;
+        }
+        HwCmd::PanicReset => {
+            while rx_cmd.try_recv().is_ok() {}
+            let _ = backend.motor_off();
+            let _ = backend.select_side(0);
+            let _ = backend.select_drive(status.drive_unit);
+            status.motor_on = false;
+            status.analyzing = false;
+            status.mode = DisplayMode::None;
+            status.activity = HwActivity::Idle;
+            status.rpm = 0;
+            status.rpm_display = String::from("--- RPM");
+            status.rpm_measure.clear();
+            status.rpm_measure_sw.clear();
+            status.index = false;
+            status.head_select = HeadSelection::Head0;
+            status.head = 0;
+            status.sectors.clear();
+            status.sectors_known = false;
+            status.format_progress = None;
+            status.log_msg = String::from("PANIC RESET (Pauline): Motor OFF & head reset to Side 0");
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::Stop => {
+            let _ = backend.motor_off();
+            status.motor_on = false;
+            status.analyzing = false;
+            status.mode = DisplayMode::None;
+            status.activity = HwActivity::Stopped;
+            status.index = false;
+            status.format_progress = None;
+            status.log_msg = String::from("Stop / Motor OFF (Pauline)");
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::ToggleMotor => {
+            let new_state = !status.motor_on;
+            let res = if new_state {
+                backend.motor_on()
+            } else {
+                backend.motor_off()
+            };
+            match res {
+                Ok(()) => {
+                    status.motor_on = new_state;
+                    if new_state {
+                        status.drive_select = true;
+                        status.activity = HwActivity::Idle;
+                        status.log_msg = String::from("Motor ON (Pauline)");
+                    } else {
+                        status.index = false;
+                        status.analyzing = false;
+                        status.mode = DisplayMode::None;
+                        status.activity = HwActivity::Stopped;
+                        status.log_msg = String::from("Motor OFF (Pauline)");
+                    }
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Motor Error: {}", e);
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetMotor(on) => {
+            if status.motor_on != on {
+                let res = if on {
+                    backend.motor_on()
+                } else {
+                    backend.motor_off()
+                };
+                match res {
+                    Ok(()) => {
+                        status.motor_on = on;
+                        if on {
+                            status.drive_select = true;
+                            status.activity = HwActivity::Idle;
+                            status.log_msg = String::from("Motor ON (Pauline)");
+                        } else {
+                            status.index = false;
+                            status.analyzing = false;
+                            status.mode = DisplayMode::None;
+                            status.activity = HwActivity::Stopped;
+                            status.log_msg = String::from("Motor OFF (Pauline)");
+                        }
+                    }
+                    Err(e) => {
+                        status.log_msg = format!("Pauline Motor Error: {}", e);
+                    }
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::Seek(target_track) => {
+            let track = target_track.min(status.step_mode.max_logical_tracks());
+            let physical_cylinder = (track * status.step_mode.multiplier()).min(83);
+            status.target_track = track;
+            status.track = track;
+            status.sectors.clear();
+            status.sectors_known = false;
+            status.activity = HwActivity::Seeking;
+            let _ = tx_status.send(status.clone());
+
+            match backend.seek_track(physical_cylinder) {
+                Ok(trk00) => {
+                    status.trk0 = trk00;
+                    status.log_msg = format!(
+                        "Pauline Seek -> Track {} (phys {}, TRK00={})",
+                        track,
+                        physical_cylinder,
+                        if trk00 { "ON" } else { "OFF" }
+                    );
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Seek Error: {}", e);
+                }
+            }
+
+            status.activity = if status.motor_on {
+                HwActivity::Idle
+            } else {
+                HwActivity::Stopped
+            };
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::RecalibrateSeek => {
+            let origin = status.track;
+            status.activity = HwActivity::Seeking;
+            let _ = tx_status.send(status.clone());
+
+            match backend.recalibrate() {
+                Ok(trk00) => {
+                    status.trk0 = trk00;
+                    if origin > 0 {
+                        let physical_origin = (origin * status.step_mode.multiplier()).min(83);
+                        match backend.seek_track(physical_origin) {
+                            Ok(trk00_after) => {
+                                status.track = origin;
+                                status.target_track = origin;
+                                status.trk0 = trk00_after;
+                                status.log_msg = format!(
+                                    "Pauline Recalibrate Track 0 -> Track {} (TRK00={})",
+                                    origin,
+                                    if trk00_after { "ON" } else { "OFF" }
+                                );
+                            }
+                            Err(e) => {
+                                status.track = 0;
+                                status.target_track = 0;
+                                status.log_msg = format!("Pauline Recalibrate return error: {}", e);
+                            }
+                        }
+                    } else {
+                        status.track = 0;
+                        status.target_track = 0;
+                        status.log_msg = format!(
+                            "Pauline Recalibrate Track 0 -> Track 0 (TRK00={})",
+                            if trk00 { "ON" } else { "OFF" }
+                        );
+                    }
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Recalibrate Error: {}", e);
+                }
+            }
+
+            status.activity = if status.motor_on {
+                HwActivity::Idle
+            } else {
+                HwActivity::Stopped
+            };
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::ZeroTrack => {
+            status.activity = HwActivity::Seeking;
+            let _ = tx_status.send(status.clone());
+
+            match backend.recalibrate() {
+                Ok(trk00) => {
+                    status.track = 0;
+                    status.target_track = 0;
+                    status.trk0 = trk00;
+                    status.sectors.clear();
+                    status.sectors_known = false;
+                    status.log_msg = format!(
+                        "Pauline Zero Track -> Track 00 (TRK00={})",
+                        if trk00 { "ON" } else { "OFF" }
+                    );
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Zero Track Error: {}", e);
+                }
+            }
+
+            status.activity = if status.motor_on {
+                HwActivity::Idle
+            } else {
+                HwActivity::Stopped
+            };
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetHead(head_val) => {
+            let (selection, head) = if head_val > 0 {
+                (HeadSelection::Head1, 1)
+            } else {
+                (HeadSelection::Head0, 0)
+            };
+            match backend.select_side(head) {
+                Ok(()) => {
+                    status.head_select = selection;
+                    status.head = head;
+                    status.log_msg = format!("Pauline Side -> {}", head);
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Side Error: {}", e);
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetHeadSelection(selection) => {
+            status.head_select = selection;
+            let target_head = match selection {
+                HeadSelection::Head0 => 0,
+                HeadSelection::Head1 => 1,
+                HeadSelection::Both => 0,
+            };
+            match backend.select_side(target_head) {
+                Ok(()) => {
+                    status.head = target_head;
+                    status.log_msg = format!("Pauline Head selection -> {}", selection.label());
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Side Error: {}", e);
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::ToggleHead => {
+            status.head_select = status.head_select.toggle_next();
+            let target_head = match status.head_select {
+                HeadSelection::Head0 => 0,
+                HeadSelection::Head1 => 1,
+                HeadSelection::Both => 0,
+            };
+            match backend.select_side(target_head) {
+                Ok(()) => {
+                    status.head = target_head;
+                    status.log_msg = format!("Pauline Head selection -> {}", status.head_select.label());
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Side Error: {}", e);
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::ToggleDriveUnit => {
+            let max_units = if status.bus_type == BusType::IbmPc { 2 } else { 4 };
+            let next_unit = (status.drive_unit + 1) % max_units;
+            if status.motor_on {
+                let _ = backend.motor_off();
+            }
+            status.drive_unit = next_unit;
+            status.unit_id = next_unit;
+            match backend.select_drive(next_unit) {
+                Ok(()) => {
+                    status.drive_select = true;
+                    if status.motor_on {
+                        let _ = backend.motor_on();
+                    }
+                    if let Ok(trk00) = backend.recalibrate() {
+                        status.trk0 = trk00;
+                        status.track = 0;
+                        status.target_track = 0;
+                    }
+                    let unit_lbl = crate::app::format_drive_unit_label(status.bus_type, status.drive_unit);
+                    status.log_msg = format!("Pauline: {} selected & Recalibrated Track 0", unit_lbl);
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Select Drive Error: {}", e);
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SelectUnit(unit) | HwCmd::SelectDrive(unit) => {
+            let max_unit = if status.bus_type == BusType::IbmPc { 1 } else { 3 };
+            let target_unit = unit.min(max_unit);
+            if status.motor_on && target_unit != status.drive_unit {
+                let _ = backend.motor_off();
+            }
+            status.drive_unit = target_unit;
+            status.unit_id = target_unit;
+            match backend.select_drive(target_unit) {
+                Ok(()) => {
+                    status.drive_select = true;
+                    if status.motor_on {
+                        let _ = backend.motor_on();
+                    }
+                    if let Ok(trk00) = backend.recalibrate() {
+                        status.trk0 = trk00;
+                        status.track = 0;
+                        status.target_track = 0;
+                    }
+                    let unit_lbl = crate::app::format_drive_unit_label(status.bus_type, status.drive_unit);
+                    status.log_msg = format!("Pauline: {} selected & Recalibrated Track 0", unit_lbl);
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Select Drive Error: {}", e);
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::ToggleVerbose => {
+            status.verbose_mode = !status.verbose_mode;
+            status.log_msg = format!("Verbose: {}", if status.verbose_mode { "ON" } else { "OFF" });
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetVerbose(v) => {
+            status.verbose_mode = v;
+            status.log_msg = format!("Verbose: {}", if status.verbose_mode { "ON" } else { "OFF" });
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::ToggleBeep => {
+            status.beep_enabled = !status.beep_enabled;
+            status.log_msg = format!("Beep: {}", if status.beep_enabled { "ON" } else { "OFF" });
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetBeep(b) => {
+            status.beep_enabled = b;
+            status.log_msg = format!("Beep: {}", if status.beep_enabled { "ON" } else { "OFF" });
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::CycleDiskFormat => {
+            status.disk_format = status.disk_format.cycle_next();
+            status.log_msg = format!("Format Profile: {}", status.disk_format.name());
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetDiskFormat(fmt) => {
+            status.disk_format = fmt;
+            status.log_msg = format!("Format Profile: {}", status.disk_format.name());
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetBusType(bus) => {
+            status.bus_type = bus;
+            if status.bus_type == BusType::IbmPc && status.drive_unit > 1 {
+                status.drive_unit = 0;
+                status.unit_id = 0;
+            }
+            let bus_byte = match status.bus_type {
+                BusType::Shugart => crate::backend::pauline::PAULINE_BUS_SHUGART,
+                BusType::IbmPc => crate::backend::pauline::PAULINE_BUS_IBM_PC,
+            };
+            let step_delay_us = pauline_step_delay_for_profile(status.preset);
+            match backend.set_bus_and_step_delay(bus_byte, step_delay_us) {
+                Ok(()) => {
+                    status.log_msg = format!(
+                        "Pauline Bus Type -> {} | Pauline profile step delay: {} us",
+                        status.bus_type.as_str(),
+                        step_delay_us
+                    );
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Bus Type Error: {}", e);
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::ToggleBusType => {
+            status.bus_type = status.bus_type.toggle();
+            if status.bus_type == BusType::IbmPc && status.drive_unit > 1 {
+                status.drive_unit = 0;
+                status.unit_id = 0;
+            }
+            let bus_byte = match status.bus_type {
+                BusType::Shugart => crate::backend::pauline::PAULINE_BUS_SHUGART,
+                BusType::IbmPc => crate::backend::pauline::PAULINE_BUS_IBM_PC,
+            };
+            let step_delay_us = pauline_step_delay_for_profile(status.preset);
+            match backend.set_bus_and_step_delay(bus_byte, step_delay_us) {
+                Ok(()) => {
+                    status.log_msg = format!(
+                        "Pauline Bus Type -> {} | Pauline profile step delay: {} us",
+                        status.bus_type.as_str(),
+                        step_delay_us
+                    );
+                }
+                Err(e) => {
+                    status.log_msg = format!("Pauline Bus Type Error: {}", e);
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetStepMode(mode) => {
+            status.step_mode = mode;
+            status.track = status.track.min(status.step_mode.max_logical_tracks());
+            status.target_track = status.target_track.min(status.step_mode.max_logical_tracks());
+            let step_delay_us = pauline_step_delay_for_profile(status.preset);
+            match backend.set_step_delay_us(step_delay_us) {
+                Ok(()) => {
+                    status.log_msg = format!(
+                        "Step Rate: {} | Pauline profile step delay: {} us",
+                        status.step_mode.as_str(),
+                        step_delay_us
+                    );
+                }
+                Err(e) => {
+                    status.log_msg = format!(
+                        "Step Rate: {} (Pauline step delay error: {})",
+                        status.step_mode.as_str(),
+                        e
+                    );
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::ToggleStepMode => {
+            status.step_mode = status.step_mode.toggle();
+            status.track = status.track.min(status.step_mode.max_logical_tracks());
+            status.target_track = status.target_track.min(status.step_mode.max_logical_tracks());
+            let step_delay_us = pauline_step_delay_for_profile(status.preset);
+            match backend.set_step_delay_us(step_delay_us) {
+                Ok(()) => {
+                    status.log_msg = format!(
+                        "Step Rate: {} | Pauline profile step delay: {} us",
+                        status.step_mode.as_str(),
+                        step_delay_us
+                    );
+                }
+                Err(e) => {
+                    status.log_msg = format!(
+                        "Step Rate: {} (Pauline step delay error: {})",
+                        status.step_mode.as_str(),
+                        e
+                    );
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::CyclePreset => {
+            let next_preset = status.preset.next();
+            status.preset = next_preset;
+            status.disk_format = next_preset.format_profile();
+            status.step_mode = next_preset.default_step();
+            status.bitrate = next_preset.target_data_rate();
+            status.density = status.bitrate == 500;
+            let max_logical = if next_preset.is_48_tpi() || status.step_mode == StepMode::Double {
+                39
+            } else {
+                79
+            };
+            status.track = status.track.min(max_logical);
+            status.target_track = status.target_track.min(max_logical);
+            let step_delay_us = pauline_step_delay_for_profile(next_preset);
+            match backend.set_step_delay_us(step_delay_us) {
+                Ok(()) => {
+                    status.log_msg = format!(
+                        "Preset: {} | Pauline profile step delay: {} us",
+                        next_preset.label(),
+                        step_delay_us
+                    );
+                }
+                Err(e) => {
+                    status.log_msg = format!(
+                        "Preset: {} (Pauline step delay error: {})",
+                        next_preset.label(),
+                        e
+                    );
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetPreset(preset) => {
+            status.preset = preset;
+            status.disk_format = preset.format_profile();
+            status.step_mode = preset.default_step();
+            status.bitrate = preset.target_data_rate();
+            status.density = status.bitrate == 500;
+            let max_logical = if preset.is_48_tpi() || status.step_mode == StepMode::Double {
+                39
+            } else {
+                79
+            };
+            status.track = status.track.min(max_logical);
+            status.target_track = status.target_track.min(max_logical);
+            let step_delay_us = pauline_step_delay_for_profile(preset);
+            match backend.set_step_delay_us(step_delay_us) {
+                Ok(()) => {
+                    status.log_msg = format!(
+                        "Preset: {} | Pauline profile step delay: {} us",
+                        preset.label(),
+                        step_delay_us
+                    );
+                }
+                Err(e) => {
+                    status.log_msg = format!(
+                        "Preset: {} (Pauline step delay error: {})",
+                        preset.label(),
+                        e
+                    );
+                }
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::CycleRpmMode => {
+            status.rpm_mode = status.rpm_mode.cycle();
+            status.log_msg = format!("RPM Mode set to [{}]", status.rpm_mode.as_str());
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::SetRpmMode(mode) => {
+            status.rpm_mode = mode;
+            status.log_msg = format!("RPM Mode set to [{}]", status.rpm_mode.as_str());
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::Analyze | HwCmd::StartAnalysis => {
+            status.mode = DisplayMode::Analyze;
+            status.analyzing = true;
+            status.sectors.clear();
+            status.sectors_known = false;
+            status.last_pass_h0 = None;
+            status.last_pass_h1 = None;
+            if !status.motor_on {
+                if backend.motor_on().is_ok() {
+                    status.motor_on = true;
+                    status.drive_select = true;
+                    thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
+                }
+            }
+            status.activity = HwActivity::ReadingAnalyzing;
+            status.log_msg = format!("Pauline Analyze started on Track {:02} (50 MHz FPGA)", status.track);
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::ReadData => {
+            status.mode = DisplayMode::ReadData;
+            status.analyzing = true;
+            status.sectors.clear();
+            status.sectors_known = false;
+            status.last_pass_h0 = None;
+            status.last_pass_h1 = None;
+            if !status.motor_on {
+                if backend.motor_on().is_ok() {
+                    status.motor_on = true;
+                    status.drive_select = true;
+                    thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
+                }
+            }
+            status.activity = HwActivity::ReadingAnalyzing;
+            status.log_msg = format!("Pauline Read Data started on Track {:02} (50 MHz FPGA)", status.track);
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::MeasureRpm => {
+            if status.mode == DisplayMode::RpmMeasure {
+                status.mode = DisplayMode::None;
+                status.analyzing = false;
+                status.activity = if status.motor_on {
+                    HwActivity::Idle
+                } else {
+                    HwActivity::Stopped
+                };
+                status.log_msg = String::from("Live RPM Test stopped");
+            } else {
+                status.mode = DisplayMode::RpmMeasure;
+                status.analyzing = false;
+                status.rpm_measure.clear();
+                status.rpm_measure_sw.clear();
+                if !status.motor_on {
+                    if backend.motor_on().is_ok() {
+                        status.motor_on = true;
+                        status.drive_select = true;
+                        thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
+                    }
+                }
+                status.activity = HwActivity::MeasuringRpm;
+                status.log_msg = String::from("Pauline Live RPM Test started (50 MHz FPGA)");
+            }
+            let _ = tx_status.send(status.clone());
+        }
+        HwCmd::FormatTrack { .. }
+        | HwCmd::FormatDisk { .. }
+        | HwCmd::EraseTrack { .. }
+        | HwCmd::EraseDisk { .. } => {
+            status.log_msg = String::from(
+                "Pauline Jalon 2: Flux Read/Analyze/RPM active (Write/Format comes in Jalon 3)",
+            );
+            let _ = tx_status.send(status.clone());
+        }
+    }
+    should_exit
+}
+
+fn pauline_hw_loop(
+    tx_status: Sender<DriveStatus>,
+    rx_cmd: Receiver<HwCmd>,
+    pauline_addr: String,
+    mut status: DriveStatus,
+) {
+    status.port_name = format!("Pauline {}", pauline_addr);
+    status.log_msg = format!("Connecting to Pauline UDP at {}...", pauline_addr);
+    let _ = tx_status.send(status.clone());
+
+    let mut rpm_sampler = RpmSampler::new(4);
+    let (tx_sound, rx_sound) = crossbeam_channel::unbounded::<AudioEvent>();
+    thread::spawn(move || sound_worker(rx_sound));
+
+    loop {
+        let mut should_exit = false;
+        match PaulineBackend::connect(&pauline_addr) {
+            Ok(mut backend) => {
+                let proto_ver = backend.protocol_version();
+                status.connected = true;
+                status.port_name = backend.name();
+                status.log_msg = format!(
+                    "Connected to {} (UDP proto v{}, HW locked)",
+                    backend.name(),
+                    proto_ver
+                );
+                let _ = tx_status.send(status.clone());
+
+                // Sync initial bus mode (IBM PC / Shugart), profile step delay, and select drive + side
+                let initial_bus = match status.bus_type {
+                    BusType::Shugart => crate::backend::pauline::PAULINE_BUS_SHUGART,
+                    BusType::IbmPc => crate::backend::pauline::PAULINE_BUS_IBM_PC,
+                };
+                let initial_step_delay_us = pauline_step_delay_for_profile(status.preset);
+                let _ = backend.set_bus_and_step_delay(initial_bus, initial_step_delay_us);
+                if let Err(e) = backend.select_drive(status.drive_unit) {
+                    status.log_msg = format!("Pauline select_drive error: {}", e);
+                } else {
+                    status.drive_select = true;
+                }
+                let _ = backend.select_side(status.head);
+                if backend.motor_on().is_ok() {
+                    status.motor_on = true;
+                }
+                match backend.recalibrate() {
+                    Ok(trk00) => {
+                        status.track = 0;
+                        status.target_track = 0;
+                        status.trk0 = trk00;
+                        status.activity = HwActivity::Idle;
+                        status.log_msg = format!(
+                            "Ready on {} - Track 0 (TRK00={}) | Pauline profile step delay: {} us",
+                            backend.name(),
+                            if trk00 { "ON" } else { "OFF" },
+                            initial_step_delay_us
+                        );
+                    }
+                    Err(e) => {
+                        status.activity = HwActivity::Idle;
+                        status.log_msg = format!("Pauline recalibrate warning: {}", e);
+                    }
+                }
+                let _ = tx_status.send(status.clone());
+
+                let mut last_poll = Instant::now();
+
+                loop {
+                    while let Ok(cmd) = rx_cmd.try_recv() {
+                        if handle_pauline_command(
+                            &mut backend,
+                            &mut status,
+                            cmd,
+                            &rx_cmd,
+                            &tx_status,
+                        ) {
+                            should_exit = true;
+                            break;
+                        }
+                        last_poll = Instant::now();
+                    }
+
+                    if should_exit {
+                        backend.shutdown();
+                        break;
+                    }
+
+                    if status.mode == DisplayMode::RpmMeasure && status.motor_on {
+                        status.activity = HwActivity::MeasuringRpm;
+                        status.io_cycle = status.io_cycle.wrapping_add(1);
+
+                        match backend.read_flux(2, 450) {
+                            Ok(decoded_gw) => {
+                                status.log_msg = format!(
+                                    "Pauline Read: {} flux pulses | {} HW index found",
+                                    decoded_gw.flux.len(),
+                                    decoded_gw.index_timestamps.len()
+                                );
+
+                                let mut hw_recorded = false;
+                                if decoded_gw.index_flux_indices.len() >= 2 {
+                                    let idx0 = decoded_gw.index_flux_indices[0];
+                                    let idx1 = decoded_gw.index_flux_indices[1];
+
+                                    let delta: u32 = if idx1 > idx0 && idx1 <= decoded_gw.flux.len() {
+                                        decoded_gw.flux[idx0..idx1].iter().sum()
+                                    } else if decoded_gw.index_timestamps.len() >= 2 {
+                                        let t0 = decoded_gw.index_timestamps[0];
+                                        let t1 = decoded_gw.index_timestamps[1];
+                                        (t1.wrapping_sub(t0)) & 0x0FFF_FFFF
+                                    } else {
+                                        0
+                                    };
+
+                                    if delta > 0 {
+                                        let rpm_float = 4_320_000_000.0 / (delta as f64);
+                                        let rpm = rpm_float.round() as u32;
+                                        if (100..=800).contains(&rpm) {
+                                            status.rpm = rpm;
+                                            status.index = true;
+                                            status.has_disk = true;
+                                            status.rpm_measure.record_sample(rpm_float, delta);
+                                            status.rpm_display = format!("{:.1} RPM", status.rpm_measure.instant_rpm);
+                                            rpm_sampler.add_sample(rpm);
+                                            hw_recorded = true;
+                                        }
+                                    }
+                                }
+
+                                match status.rpm_mode {
+                                    RpmMode::HwIndex => {
+                                        if !hw_recorded {
+                                            status.rpm = 0;
+                                            status.index = false;
+                                        }
+                                    }
+                                    RpmMode::Auto => {
+                                        if !hw_recorded {
+                                            if let Some((rpm_u32, delta)) =
+                                                calculate_rpm_from_mfm_headers_targeted(&decoded_gw.flux, status.bitrate)
+                                            {
+                                                let rpm_float = 4_320_000_000.0 / (delta as f64);
+                                                status.rpm = rpm_u32;
+                                                status.index = false;
+                                                status.has_disk = true;
+                                                status.rpm_measure.record_sample(rpm_float, delta);
+                                                status.rpm_display = format!("{:.1} RPM", status.rpm_measure.instant_rpm);
+                                                rpm_sampler.add_sample(status.rpm);
+                                            } else {
+                                                status.rpm = 0;
+                                                status.index = false;
+                                            }
+                                        }
+                                    }
+                                    RpmMode::SwSync => {
+                                        let sw_samples = extract_all_sw_sync_samples(&decoded_gw.flux, status.bitrate);
+                                        if !sw_samples.is_empty() {
+                                            for (rpm_float, delta) in sw_samples {
+                                                status.rpm = rpm_float.round() as u32;
+                                                status.has_disk = true;
+                                                status.rpm_measure.record_sample(rpm_float, delta);
+                                                status.rpm_display = format!("{:.1} RPM", status.rpm_measure.instant_rpm);
+                                                rpm_sampler.add_sample(status.rpm);
+                                            }
+                                        } else {
+                                            status.rpm = 0;
+                                            status.rpm_display = String::from("--- RPM");
+                                            status.rpm_measure.clear();
+                                        }
+                                    }
+                                    RpmMode::Dual => {
+                                        let sw_samples = extract_all_sw_sync_samples(&decoded_gw.flux, status.bitrate);
+                                        for (rpm_float, delta) in sw_samples {
+                                            status.rpm_measure_sw.record_sample(rpm_float, delta);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                status.index = false;
+                                status.log_msg = format!("Pauline RPM Flux Error: {}", e);
+                            }
+                        }
+                        last_poll = Instant::now();
+                        let _ = tx_status.send(status.clone());
+                        thread::sleep(Duration::from_millis(15));
+                    } else if status.analyzing && status.motor_on {
+                        if status.head_select == HeadSelection::Both {
+                            let next_head = if status.head == 0 { 1 } else { 0 };
+                            let _ = backend.select_side(next_head);
+                            thread::sleep(Duration::from_millis(HEAD_SWITCH_SETTLE_MS));
+                            status.head = next_head;
+                        }
+
+                        status.activity = HwActivity::ReadingAnalyzing;
+                        status.io_cycle = status.io_cycle.wrapping_add(1);
+
+                        let pass_start = Instant::now();
+                        let diag = match backend.read_flux(1, 225) {
+                            Ok(decoded_gw) => decode_flux_to_track_diagnostic(
+                                decoded_gw,
+                                status.track,
+                                &mut status,
+                                &tx_status,
+                            ),
+                            Err(e) => {
+                                status.log_msg = format!("Pauline Flux Error: {}", e);
+                                TrackAnalysisResult {
+                                    has_disk: false,
+                                    bitrate: status.bitrate,
+                                    disk_format: status.disk_format,
+                                    preset: status.preset,
+                                    sector_count: 0,
+                                    sectors_known: false,
+                                    sectors: Vec::new(),
+                                    on_track_count: 0,
+                                    off_track_count: 0,
+                                    off_track_details: String::from("NONE"),
+                                    crc_err_count: 0,
+                                    alignment_pct: 0.0,
+                                    index_timestamps: Vec::new(),
+                                    instant_rpms: Vec::new(),
+                                    rev_time_ms: pass_start.elapsed().as_secs_f64() * 1000.0,
+                                    rpm_instant: None,
+                                    jitter_pct: None,
+                                    gap0_us: None,
+                                    pll_quality_pct: None,
+                                    interleave: None,
+                                    read_status: DriveReadStatus::IoError,
+                                }
+                            }
+                        };
+
+                        for &r in &diag.instant_rpms {
+                            rpm_sampler.add_sample(r);
+                        }
+                        if diag.has_disk && !diag.index_timestamps.is_empty() {
+                            let avg = rpm_sampler.average();
+                            if avg > 0 {
+                                status.rpm = avg;
+                            }
+                        }
+                        status.index = !diag.index_timestamps.is_empty();
+
+                        process_track_diagnostic(&mut status, &diag, &tx_sound);
+
+                        if status.sectors_known {
+                            let disk_desc = if status.disk_format == DiskFormat::AmigaDos
+                                || status.preset == PresetProfile::Amiga35Dd
+                            {
+                                "880K DD AmigaDOS"
+                            } else if status.density {
+                                "1.44M HD"
+                            } else {
+                                "720K DD"
+                            };
+
+                            if status.mode == DisplayMode::ReadData {
+                                status.log_msg = format!(
+                                    "Pauline Read Data: {} Sectors read ({}k {})",
+                                    status.sectors.len(),
+                                    diag.bitrate,
+                                    disk_desc
+                                );
+                            } else {
+                                status.log_msg = format!(
+                                    "Pauline Analyze: {}k ({}) - {} sectors (Alignment: {:.1}%)",
+                                    diag.bitrate,
+                                    disk_desc,
+                                    status.sectors.len(),
+                                    diag.alignment_pct
+                                );
+                            }
+                        } else if diag.read_status == DriveReadStatus::IoError {
+                            // Keep detailed error message from read_flux
+                        } else if !diag.has_disk || diag.read_status == DriveReadStatus::NoDiskOrNoIndex {
+                            status.log_msg = format!(
+                                "Pauline Analyze: Track {} -> No Disk / No Index pulse",
+                                status.track
+                            );
+                        } else {
+                            status.log_msg = format!(
+                                "Pauline Analyze: Track {} -> ? (No valid IDAM sector found)",
+                                status.track
+                            );
+                        }
+
+                        last_poll = Instant::now();
+                        let _ = tx_status.send(status.clone());
+                        if !diag.has_disk || diag.read_status != DriveReadStatus::Ok {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    } else {
+                        // Periodic status poll / keepalive when idle
+                        if last_poll.elapsed() >= Duration::from_secs(2) {
+                            if let Ok(bits) = backend.get_status() {
+                                status.trk0 = (bits & 0x01) != 0;
+                                status.index = (bits & 0x02) != 0;
+                                status.write_protect = (bits & 0x04) != 0;
+                                status.write_protected = status.write_protect;
+                            } else if let Ok(trk00) = backend.read_trk00() {
+                                status.trk0 = trk00;
+                            }
+                            last_poll = Instant::now();
+                        }
+
+                        if tx_status.send(status.clone()).is_err() {
+                            backend.shutdown();
+                            should_exit = true;
+                            break;
+                        }
+
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+
+                backend.shutdown();
+                status.connected = false;
+                status.activity = HwActivity::WaitingPort;
+                status.motor_on = false;
+                status.log_msg = String::from("Disconnected from Pauline (HW unlocked)");
+                let _ = tx_status.send(status.clone());
+            }
+            Err(e) => {
+                status.connected = false;
+                status.activity = HwActivity::WaitingPort;
+                status.log_msg = format!("Pauline UDP connect error ({}): {}", pauline_addr, e);
+                let _ = tx_status.send(status.clone());
+
+                // Allow clean exit even while waiting for Pauline
+                let wait_start = Instant::now();
+                while wait_start.elapsed() < Duration::from_millis(500) {
+                    if let Ok(HwCmd::Exit) = rx_cmd.try_recv() {
+                        should_exit = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+
+        if should_exit {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn hw_thread(
     tx_status: Sender<DriveStatus>,
     rx_cmd: Receiver<HwCmd>,
     port_arg: Option<String>,
+    pauline_addr: Option<String>,
     initial_drive_unit: u8,
     initial_bus_type: BusType,
     initial_step_mode: StepMode,
@@ -5098,6 +5692,12 @@ pub fn hw_thread(
     status.disk_format = initial_preset.format_profile();
     status.bitrate = initial_preset.target_data_rate();
     status.density = status.bitrate == 500;
+
+    if let Some(addr) = pauline_addr {
+        pauline_hw_loop(tx_status, rx_cmd, addr, status);
+        return;
+    }
+
     let mut rpm_sampler = RpmSampler::new(4);
 
     let (tx_sound, rx_sound) = crossbeam_channel::unbounded::<AudioEvent>();
