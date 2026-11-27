@@ -34,6 +34,24 @@ pub trait FloppyHardwareBackend: Send {
     /// Select active floppy head / side (0 or 1).
     fn select_side(&mut self, side: u8) -> Result<(), String>;
 
+    /// Write raw magnetic flux transition intervals (in AlignTesterDiag's 72 MHz clock)
+    /// to the currently selected drive/cylinder/head.
+    /// Returns `Ok(true)` on success, `Ok(false)` if the diskette is hardware write-protected,
+    /// or `Err(msg)` on transport/hardware failure.
+    #[allow(dead_code)]
+    fn write_flux(
+        &mut self,
+        flux_ticks_72mhz: &[u32],
+        cue_at_index: bool,
+        terminate_at_index: bool,
+    ) -> Result<bool, String>;
+
+    /// Perform a DC flux erase on the currently selected drive/cylinder/head
+    /// for the specified duration in AlignTesterDiag's 72 MHz clock.
+    /// Returns `Ok(true)` on success, `Ok(false)` if the diskette is hardware write-protected,
+    /// or `Err(msg)` on transport/hardware failure.
+    fn erase_track(&mut self, duration_ticks_72mhz: u32) -> Result<bool, String>;
+
     /// Gracefully release hardware resources (stop motor, deselect / unlock).
     fn shutdown(&mut self) {}
 }

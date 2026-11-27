@@ -17,6 +17,7 @@
 //! - `status`: `u8` (`0x00` = OK)
 //! - `value`: `u8` (protocol version for LOCK_HW, TRK00 state for RECALIBRATE/SEEK/READ_TRK00)
 
+use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -60,7 +61,10 @@ pub const CMD_RECALIBRATE: u8 = 0x12;
 pub const CMD_SEEK: u8 = 0x13;
 pub const CMD_READ_TRK00: u8 = 0x14;
 pub const CMD_GET_STATUS: u8 = 0x15;
+pub const CMD_PANIC_RESET: u8 = 0x16;
 pub const CMD_READ_FLUX: u8 = 0x20;
+pub const CMD_WRITE_FLUX: u8 = 0x21;
+pub const CMD_WRITE_FLUX_CHUNK: u8 = 0x22;
 
 // Response status codes
 pub const STATUS_OK: u8 = 0x00;
@@ -69,11 +73,22 @@ pub const STATUS_ERR_LOCKED: u8 = 0x02;
 pub const STATUS_ERR_NOT_LOCKED: u8 = 0x03;
 pub const STATUS_ERR_HW_FAIL: u8 = 0x04;
 pub const STATUS_ERR_BAD_PARAM: u8 = 0x05;
+pub const STATUS_ERR_WPROT: u8 = 0x06;
+pub const STATUS_ERR_MISSING_CHUNK: u8 = 0x07;
+pub const STATUS_ERR_CRC: u8 = 0x08;
+pub const STATUS_ERR_LZ4: u8 = 0x09;
+pub const STATUS_ERR_TIMEOUT: u8 = 0x0A;
 
 pub const UDP_HEADER_LEN: usize = 7;
 pub const UDP_RESPONSE_LEN: usize = 9;
+pub const UDP_WRITE_RESP_LEN: usize = 16;
+pub const UDP_WRITE_CHUNK_HDR_LEN: usize = 16;
+pub const UDP_WRITE_CHUNK_MAX_PAYLOAD: usize = 1200;
 pub const UDP_FLUX_HDR_LEN: usize = 26;
 pub const UDP_FLUX_MAX_PAYLOAD: usize = 1360;
+pub const WRITE_FLAG_DC_ERASE: u8 = 0x01;
+pub const WRITE_FLAG_HEAD1: u8 = 0x02;
+pub const WRITE_FLAG_HAS_HEAD: u8 = 0x04;
 
 // Compact uncompressed flux stream opcodes (before LZ4 compression, from main_udp.c)
 const FLUX_OP_END: u8 = 0x00;
@@ -83,6 +98,9 @@ const FLUX_OP_INDEX: u8 = 0xFC;
 
 const DEFAULT_UDP_TIMEOUT_MS: u64 = 1500;
 const SEEK_UDP_TIMEOUT_MS: u64 = 5000;
+const WRITE_FLUX_UDP_TIMEOUT_MS: u64 = 4500;
+const WRITE_FLUX_MAX_TIMEOUT_RETRIES: usize = 3;
+const WRITE_TO_READ_RECOVERY_MS: u64 = 5;
 const FLUX_FIRST_CHUNK_TIMEOUT_MS: u64 = 5000;
 const FLUX_INTER_CHUNK_TIMEOUT_MS: u64 = 600;
 
@@ -189,6 +207,173 @@ pub fn decode_pauline_flux_stream(raw: &[u8], sample_rate_hz: u32) -> DecodedGwF
     }
 }
 
+/// Converts a duration or interval in AlignTesterDiag's 72 MHz clock to Pauline's 50 MHz clock.
+#[inline]
+pub fn scale_72mhz_to_50mhz(ticks_72mhz: u32) -> u32 {
+    const SRC_HZ: u64 = 72_000_000;
+    const DST_HZ: u64 = PAULINE_SAMPLE_FREQ_HZ as u64;
+    (((ticks_72mhz as u64) * DST_HZ + (SRC_HZ / 2)) / SRC_HZ) as u32
+}
+
+/// Encodes AlignTesterDiag's 72 MHz flux transition intervals into Pauline's compact
+/// 50 MHz byte stream (ready for `lz4_flex::block::compress`).
+///
+/// Uses cumulative 64-bit integer scaling (`72 MHz -> 50 MHz`) so there is zero
+/// cumulative rounding drift across an entire track revolution.
+pub fn encode_pauline_write_flux_stream(flux_ticks_72mhz: &[u32]) -> Vec<u8> {
+    const SRC_HZ: u64 = 72_000_000;
+    const DST_HZ: u64 = PAULINE_SAMPLE_FREQ_HZ as u64;
+
+    let mut out = Vec::with_capacity(flux_ticks_72mhz.len() + 16);
+    let mut cum_src: u64 = 0;
+    let mut prev_dst: u64 = 0;
+
+    for &t72 in flux_ticks_72mhz {
+        if t72 == 0 {
+            continue;
+        }
+        cum_src += t72 as u64;
+        let cur_dst = (cum_src * DST_HZ + (SRC_HZ / 2)) / SRC_HZ;
+        let delta = cur_dst.saturating_sub(prev_dst).max(1);
+        prev_dst = cur_dst;
+
+        if delta <= 249 {
+            out.push(delta as u8);
+        } else if delta <= u16::MAX as u64 {
+            out.push(FLUX_OP_DELTA_U16);
+            out.extend_from_slice(&(delta as u16).to_le_bytes());
+        } else {
+            out.push(FLUX_OP_DELTA_U32);
+            out.extend_from_slice(&(delta as u32).to_le_bytes());
+        }
+    }
+
+    out.push(FLUX_OP_END);
+    out
+}
+
+/// Pre-encoded 50 MHz Pauline flux track, LZ4-compressed in memory before the formatting loop
+/// to eliminate CPU encoding latency between passes.
+#[derive(Clone, Debug)]
+pub struct PreencodedPaulineTrack {
+    pub uncompressed_len: u32,
+    pub compressed: Vec<u8>,
+}
+
+impl PreencodedPaulineTrack {
+    /// Converts 72 MHz flux transition intervals to Pauline's 50 MHz stream and LZ4-compresses it.
+    pub fn from_flux_72mhz(flux_ticks_72mhz: &[u32]) -> Result<Self, String> {
+        if flux_ticks_72mhz.is_empty() {
+            return Err("Pauline pre-encode called with empty flux stream".to_string());
+        }
+        let raw_stream = encode_pauline_write_flux_stream(flux_ticks_72mhz);
+        let compressed = lz4_flex::block::compress(&raw_stream);
+        if compressed.len() > 512 * 1024 {
+            return Err(format!(
+                "Pauline write_flux compressed payload too large ({} bytes > 512 KB)",
+                compressed.len()
+            ));
+        }
+        let total_chunks = compressed.len().div_ceil(UDP_WRITE_CHUNK_MAX_PAYLOAD).max(1);
+        if total_chunks > 512 {
+            return Err(format!(
+                "Pauline write_flux too many chunks ({} > 512)",
+                total_chunks
+            ));
+        }
+        Ok(Self {
+            uncompressed_len: raw_stream.len() as u32,
+            compressed,
+        })
+    }
+}
+
+/// Builds a `CMD_WRITE_FLUX_CHUNK (0x22)` UDP packet with Little-Endian header and IEEE CRC-32.
+///
+/// Header after 7-byte common UDP header (16 bytes):
+/// `[session_id: u16, chunk_seq: u16, total_chunks: u16, offset: u32, chunk_len: u16, crc32: u32]`
+pub fn build_write_flux_chunk_packet(
+    req_seq: u16,
+    session_id: u16,
+    chunk_seq: u16,
+    total_chunks: u16,
+    offset: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let crc = crc32_ieee(payload);
+    let mut body = Vec::with_capacity(UDP_WRITE_CHUNK_HDR_LEN + payload.len());
+    body.extend_from_slice(&session_id.to_le_bytes());
+    body.extend_from_slice(&chunk_seq.to_le_bytes());
+    body.extend_from_slice(&total_chunks.to_le_bytes());
+    body.extend_from_slice(&offset.to_le_bytes());
+    body.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    body.extend_from_slice(&crc.to_le_bytes());
+    body.extend_from_slice(payload);
+    encode_request(req_seq, CMD_WRITE_FLUX_CHUNK, &body)
+}
+
+/// Builds a `CMD_WRITE_FLUX (0x21)` UDP execution packet.
+///
+/// Parameters after 7-byte common UDP header (9 bytes):
+/// `[session_id: u16, uncompressed_len: u32, cue_at_index: u8, terminate_at_index: u8, flags: u8]`
+pub fn build_write_flux_packet(
+    req_seq: u16,
+    session_id: u16,
+    uncompressed_len: u32,
+    cue_at_index: bool,
+    terminate_at_index: bool,
+    flags: u8,
+) -> Vec<u8> {
+    let mut body = [0u8; 9];
+    body[0..2].copy_from_slice(&session_id.to_le_bytes());
+    body[2..6].copy_from_slice(&uncompressed_len.to_le_bytes());
+    body[6] = if cue_at_index { 1 } else { 0 };
+    body[7] = if terminate_at_index { 1 } else { 0 };
+    body[8] = flags;
+    encode_request(req_seq, CMD_WRITE_FLUX, &body)
+}
+
+/// Decoded 16-byte Pauline `CMD_WRITE_FLUX (0x21)` response packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaulineWriteResponse {
+    pub seq: u16,
+    pub opcode: u8,
+    pub status: u8,
+    /// Number of transitions written on `STATUS_OK`, or `first_missing_chunk` index on `STATUS_ERR_MISSING_CHUNK`.
+    pub transitions_or_missing: u32,
+    pub duration_us: u32,
+}
+
+/// Decodes a 16-byte Pauline `CMD_WRITE_FLUX (0x21)` response packet (Little-Endian).
+pub fn decode_write_response(buf: &[u8]) -> Result<PaulineWriteResponse, String> {
+    if buf.len() < UDP_WRITE_RESP_LEN {
+        return Err(format!(
+            "Short WRITE_FLUX response ({} bytes, expected {})",
+            buf.len(),
+            UDP_WRITE_RESP_LEN
+        ));
+    }
+    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if magic != PAULINE_MAGIC {
+        return Err(format!(
+            "Invalid Pauline magic 0x{:08X} (expected 0x{:08X})",
+            magic, PAULINE_MAGIC
+        ));
+    }
+    let seq = u16::from_le_bytes([buf[4], buf[5]]);
+    let opcode = buf[6];
+    let status = buf[7];
+    let transitions_or_missing = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let duration_us = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    Ok(PaulineWriteResponse {
+        seq,
+        opcode,
+        status,
+        transitions_or_missing,
+        duration_us,
+    })
+}
+
 /// Normalizes a `--pauline <IP[:PORT]>` argument, appending `:9000` when no port is given.
 pub fn normalize_pauline_addr(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -266,6 +451,11 @@ fn status_str(status: u8) -> &'static str {
         STATUS_ERR_NOT_LOCKED => "HW_NOT_LOCKED",
         STATUS_ERR_HW_FAIL => "HW_FAIL",
         STATUS_ERR_BAD_PARAM => "BAD_PARAM",
+        STATUS_ERR_WPROT => "WRITE_PROTECTED",
+        STATUS_ERR_MISSING_CHUNK => "MISSING_CHUNK",
+        STATUS_ERR_CRC => "CRC32_MISMATCH",
+        STATUS_ERR_LZ4 => "LZ4_DECOMPRESS_ERROR",
+        STATUS_ERR_TIMEOUT => "WRITE_TIMEOUT",
         _ => "UNKNOWN_ERROR",
     }
 }
@@ -276,6 +466,7 @@ pub struct PaulineBackend {
     target: SocketAddr,
     target_display: String,
     seq: u16,
+    write_session_id: u16,
     protocol_version: u8,
     drive: u8,
     side: u8,
@@ -311,6 +502,7 @@ impl PaulineBackend {
             target,
             target_display: normalized,
             seq: 0,
+            write_session_id: 0,
             protocol_version: 0,
             drive: 0,
             side: 0,
@@ -394,6 +586,121 @@ impl PaulineBackend {
         )?;
         self.last_trk00 = (resp.value & 0x01) != 0;
         Ok(resp.value)
+    }
+
+    /// Immediately cuts WGATE, stops the write/dump DMA engine, turns motor OFF, and selects Side 0
+    /// via `CMD_PANIC_RESET (0x16)`.
+    pub fn panic_reset(&mut self) -> Result<(), String> {
+        self.exchange(
+            CMD_PANIC_RESET,
+            &[],
+            Duration::from_millis(DEFAULT_UDP_TIMEOUT_MS),
+        )?;
+        self.motor_on = false;
+        self.side = 0;
+        Ok(())
+    }
+
+    fn next_write_session_id(&mut self) -> u16 {
+        self.write_session_id = self.write_session_id.wrapping_add(1);
+        if self.write_session_id == 0 {
+            self.write_session_id = 1;
+        }
+        self.write_session_id
+    }
+
+    fn send_write_flux_exec(
+        &mut self,
+        session_id: u16,
+        uncompressed_len: u32,
+        cue_at_index: bool,
+        terminate_at_index: bool,
+        flags: u8,
+    ) -> Result<PaulineWriteResponse, String> {
+        let mut buf = [0u8; 64];
+        let timeout = Duration::from_millis(WRITE_FLUX_UDP_TIMEOUT_MS);
+
+        for retry in 0..=WRITE_FLUX_MAX_TIMEOUT_RETRIES {
+            let seq = self.next_seq();
+            let pkt = build_write_flux_packet(
+                seq,
+                session_id,
+                uncompressed_len,
+                cue_at_index,
+                terminate_at_index,
+                flags,
+            );
+
+            let _ = self.socket.set_read_timeout(Some(timeout));
+            self.socket
+                .send_to(&pkt, self.target)
+                .map_err(|e| format!("UDP send_to {} (WRITE_FLUX) failed: {}", self.target, e))?;
+
+            let start = Instant::now();
+            loop {
+                if start.elapsed() > timeout {
+                    if retry < WRITE_FLUX_MAX_TIMEOUT_RETRIES {
+                        break;
+                    }
+                    let _ = self
+                        .socket
+                        .set_read_timeout(Some(Duration::from_millis(DEFAULT_UDP_TIMEOUT_MS)));
+                    return Err(format!(
+                        "Pauline WRITE_FLUX response timeout after {} retries (session_id={})",
+                        WRITE_FLUX_MAX_TIMEOUT_RETRIES, session_id
+                    ));
+                }
+                match self.socket.recv_from(&mut buf) {
+                    Ok((n, _from)) => {
+                        if n < UDP_RESPONSE_LEN {
+                            continue;
+                        }
+                        let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                        if magic != PAULINE_MAGIC {
+                            continue;
+                        }
+                        let rx_seq = u16::from_le_bytes([buf[4], buf[5]]);
+                        // Ignore ACKs belonging to 0x22 chunks or stale commands
+                        if rx_seq != seq {
+                            continue;
+                        }
+                        let op = buf[6];
+                        if op != CMD_WRITE_FLUX {
+                            continue;
+                        }
+                        let _ = self
+                            .socket
+                            .set_read_timeout(Some(Duration::from_millis(DEFAULT_UDP_TIMEOUT_MS)));
+                        return decode_write_response(&buf[..n]);
+                    }
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        if retry < WRITE_FLUX_MAX_TIMEOUT_RETRIES {
+                            break;
+                        }
+                        let _ = self
+                            .socket
+                            .set_read_timeout(Some(Duration::from_millis(DEFAULT_UDP_TIMEOUT_MS)));
+                        return Err(format!(
+                            "Pauline WRITE_FLUX UDP timeout after {} retries (session_id={}): {}",
+                            WRITE_FLUX_MAX_TIMEOUT_RETRIES, session_id, e
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .socket
+                            .set_read_timeout(Some(Duration::from_millis(DEFAULT_UDP_TIMEOUT_MS)));
+                        return Err(format!("Pauline WRITE_FLUX UDP recv error: {}", e));
+                    }
+                }
+            }
+        }
+
+        let _ = self
+            .socket
+            .set_read_timeout(Some(Duration::from_millis(DEFAULT_UDP_TIMEOUT_MS)));
+        Err("Pauline WRITE_FLUX response timeout".to_string())
     }
 
     /// Captures raw 50 MHz magnetic flux from Pauline's DDR3 DMA buffer via `CMD_READ_FLUX (0x20)`.
@@ -549,6 +856,148 @@ impl PaulineBackend {
         Ok(decode_pauline_flux_stream(&decompressed, sample_rate_hz))
     }
 
+    /// Transmits a pre-encoded, LZ4-compressed 50 MHz flux track via `CMD_WRITE_FLUX_CHUNK (0x22)`
+    /// and executes it on Pauline's FPGA via `CMD_WRITE_FLUX (0x21)` with targeted missing-chunk
+    /// retransmission and idempotent session retry.
+    pub fn write_preencoded_flux(
+        &mut self,
+        track: &PreencodedPaulineTrack,
+        cue_at_index: bool,
+        terminate_at_index: bool,
+    ) -> Result<bool, String> {
+        let session_id = self.next_write_session_id();
+        let chunks: Vec<&[u8]> = track
+            .compressed
+            .chunks(UDP_WRITE_CHUNK_MAX_PAYLOAD)
+            .collect();
+        let total_chunks = chunks.len().max(1);
+        if total_chunks > 512 {
+            return Err(format!(
+                "Pauline write_flux too many chunks ({} > 512)",
+                total_chunks
+            ));
+        }
+
+        // 1. Transmit all 0x22 chunks with CRC-32
+        for (idx, chunk_data) in chunks.iter().enumerate() {
+            let offset = (idx * UDP_WRITE_CHUNK_MAX_PAYLOAD) as u32;
+            let seq = self.next_seq();
+            let pkt = build_write_flux_chunk_packet(
+                seq,
+                session_id,
+                idx as u16,
+                total_chunks as u16,
+                offset,
+                chunk_data,
+            );
+            self.socket.send_to(&pkt, self.target).map_err(|e| {
+                format!(
+                    "UDP send_to {} (WRITE_FLUX_CHUNK {}) failed: {}",
+                    self.target, idx, e
+                )
+            })?;
+        }
+
+        // 2. Trigger CMD_WRITE_FLUX (0x21) with targeted retransmission on STATUS_ERR_MISSING_CHUNK
+        let write_flags = WRITE_FLAG_HAS_HEAD | if self.side != 0 { WRITE_FLAG_HEAD1 } else { 0 };
+        const MAX_MISSING_RETRIES: usize = 8;
+        for _attempt in 0..=MAX_MISSING_RETRIES {
+            let resp = self.send_write_flux_exec(
+                session_id,
+                track.uncompressed_len,
+                cue_at_index,
+                terminate_at_index,
+                write_flags,
+            )?;
+
+            match resp.status {
+                STATUS_OK => return Ok(true),
+                STATUS_ERR_WPROT => return Ok(false),
+                STATUS_ERR_MISSING_CHUNK => {
+                    let missing_idx = resp.transitions_or_missing as usize;
+                    if missing_idx >= chunks.len() {
+                        return Err(format!(
+                            "Pauline WRITE_FLUX reported invalid missing chunk index {} (total {})",
+                            missing_idx,
+                            chunks.len()
+                        ));
+                    }
+                    let offset = (missing_idx * UDP_WRITE_CHUNK_MAX_PAYLOAD) as u32;
+                    let seq = self.next_seq();
+                    let pkt = build_write_flux_chunk_packet(
+                        seq,
+                        session_id,
+                        missing_idx as u16,
+                        total_chunks as u16,
+                        offset,
+                        chunks[missing_idx],
+                    );
+                    self.socket.send_to(&pkt, self.target).map_err(|e| {
+                        format!(
+                            "UDP retransmit chunk {} to {} failed: {}",
+                            missing_idx, self.target, e
+                        )
+                    })?;
+                }
+                other => {
+                    return Err(format!(
+                        "Pauline WRITE_FLUX failed: {} (0x{:02X})",
+                        status_str(other),
+                        other
+                    ));
+                }
+            }
+        }
+
+        Err("Pauline WRITE_FLUX failed: too many missing-chunk retransmissions".to_string())
+    }
+
+    /// Performs a zero-overhead Read-After-Write cycle using a pre-encoded LZ4 track:
+    /// writes via `CMD_WRITE_FLUX`, waits for head write-to-read recovery (`5 ms`),
+    /// then captures the freshly written track via `CMD_READ_FLUX (0x20)`.
+    pub fn write_preencoded_flux_and_read_back(
+        &mut self,
+        track: &PreencodedPaulineTrack,
+        cue_at_index: bool,
+        terminate_at_index: bool,
+        verify_revs: u8,
+        verify_duration_ms: u16,
+    ) -> Result<Option<DecodedGwFlux>, String> {
+        let written = self.write_preencoded_flux(track, cue_at_index, terminate_at_index)?;
+        if !written {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(WRITE_TO_READ_RECOVERY_MS));
+        let captured = self.read_flux(verify_revs, verify_duration_ms)?;
+        Ok(Some(captured))
+    }
+
+    /// Performs a Read-After-Write cycle: writes 72 MHz flux transitions via `CMD_WRITE_FLUX`,
+    /// waits for head write-to-read recovery, then captures the freshly written track via
+    /// `CMD_READ_FLUX (0x20)` for sector & CRC verification.
+    ///
+    /// Returns:
+    /// - `Ok(Some(DecodedGwFlux))` when the write succeeded and the read-back capture completed.
+    /// - `Ok(None)` when the diskette is hardware write-protected (`STATUS_ERR_WPROT`).
+    /// - `Err(msg)` on UDP/hardware failure during write or read-back.
+    #[allow(dead_code)]
+    pub fn write_flux_and_read_back(
+        &mut self,
+        flux_ticks_72mhz: &[u32],
+        cue_at_index: bool,
+        terminate_at_index: bool,
+        verify_revs: u8,
+        verify_duration_ms: u16,
+    ) -> Result<Option<DecodedGwFlux>, String> {
+        let written = self.write_flux(flux_ticks_72mhz, cue_at_index, terminate_at_index)?;
+        if !written {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(WRITE_TO_READ_RECOVERY_MS));
+        let captured = self.read_flux(verify_revs, verify_duration_ms)?;
+        Ok(Some(captured))
+    }
+
     fn next_seq(&mut self) -> u16 {
         self.seq = self.seq.wrapping_add(1);
         if self.seq == 0 {
@@ -679,6 +1128,40 @@ impl FloppyHardwareBackend for PaulineBackend {
             Duration::from_millis(DEFAULT_UDP_TIMEOUT_MS),
         )?;
         Ok(())
+    }
+
+    fn write_flux(
+        &mut self,
+        flux_ticks_72mhz: &[u32],
+        cue_at_index: bool,
+        terminate_at_index: bool,
+    ) -> Result<bool, String> {
+        let preencoded = PreencodedPaulineTrack::from_flux_72mhz(flux_ticks_72mhz)?;
+        self.write_preencoded_flux(&preencoded, cue_at_index, terminate_at_index)
+    }
+
+    fn erase_track(&mut self, duration_ticks_72mhz: u32) -> Result<bool, String> {
+        let ticks_50mhz = scale_72mhz_to_50mhz(duration_ticks_72mhz).max(1);
+        let session_id = self.next_write_session_id();
+        let erase_flags = WRITE_FLAG_DC_ERASE
+            | WRITE_FLAG_HAS_HEAD
+            | if self.side != 0 { WRITE_FLAG_HEAD1 } else { 0 };
+        let resp = self.send_write_flux_exec(
+            session_id,
+            ticks_50mhz,
+            false,
+            false,
+            erase_flags,
+        )?;
+        match resp.status {
+            STATUS_OK => Ok(true),
+            STATUS_ERR_WPROT => Ok(false),
+            other => Err(format!(
+                "Pauline ERASE_TRACK failed: {} (0x{:02X})",
+                status_str(other),
+                other
+            )),
+        }
     }
 
     fn shutdown(&mut self) {
@@ -902,5 +1385,305 @@ mod tests {
         assert_eq!(pauline_step_delay_for_profile(PresetProfile::Pc525Dd), 6000);
         assert_eq!(pauline_step_delay_for_profile(PresetProfile::Pc525DdOnHd), 6000);
         assert_eq!(pauline_step_delay_for_profile(PresetProfile::Cpc30Data), 12000);
+    }
+
+    #[test]
+    fn test_encode_pauline_write_flux_72mhz_to_50mhz_and_roundtrip() {
+        // 72 MHz intervals: 144 ticks = 2.0 us (100 @ 50MHz), 216 ticks = 3.0 us (150 @ 50MHz),
+        // 288 ticks = 4.0 us (200 @ 50MHz), 432 ticks = 6.0 us (300 @ 50MHz -> U16 op),
+        // 144_000 ticks = 2.0 ms (100_000 @ 50MHz -> U32 op)
+        let input_72m = vec![144, 216, 288, 432, 144_000];
+        let raw_50m = encode_pauline_write_flux_stream(&input_72m);
+
+        // Verify compact opcodes
+        assert_eq!(raw_50m[0], 100);
+        assert_eq!(raw_50m[1], 150);
+        assert_eq!(raw_50m[2], 200);
+        assert_eq!(raw_50m[3], FLUX_OP_DELTA_U16);
+        assert_eq!(u16::from_le_bytes([raw_50m[4], raw_50m[5]]), 300);
+        assert_eq!(raw_50m[6], FLUX_OP_DELTA_U32);
+        assert_eq!(
+            u32::from_le_bytes([raw_50m[7], raw_50m[8], raw_50m[9], raw_50m[10]]),
+            100_000
+        );
+        assert_eq!(raw_50m[11], FLUX_OP_END);
+
+        // Round-trip back to 72 MHz via decode_pauline_flux_stream
+        let decoded = decode_pauline_flux_stream(&raw_50m, PAULINE_SAMPLE_FREQ_HZ);
+        assert_eq!(decoded.flux, input_72m);
+
+        // Verify zero cumulative drift over 10,000 non-integer-ratio transitions (142 ticks @ 72 MHz, Amiga DD)
+        let amiga_flux = vec![142u32; 10_000];
+        let raw_amiga = encode_pauline_write_flux_stream(&amiga_flux);
+        let decoded_amiga = decode_pauline_flux_stream(&raw_amiga, PAULINE_SAMPLE_FREQ_HZ);
+        let sum_in: u64 = amiga_flux.iter().map(|&x| x as u64).sum();
+        let sum_out: u64 = decoded_amiga.flux.iter().map(|&x| x as u64).sum();
+        assert!(
+            sum_in.abs_diff(sum_out) <= 2,
+            "Cumulative drift too large: in={} out={}",
+            sum_in,
+            sum_out
+        );
+    }
+
+    #[test]
+    fn test_crc32_ieee_standard_vector() {
+        // Standard IEEE 802.3 CRC-32 check value for "123456789" is 0xCBF43926
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(&[]), 0x0000_0000);
+    }
+
+    #[test]
+    fn test_write_flux_chunk_0x22_and_exec_0x21_packet_format() {
+        let payload = b"LZ4_PAYLOAD_TEST_DATA";
+        let pkt = build_write_flux_chunk_packet(0x0042, 0x1234, 2, 5, 2400, payload);
+        assert_eq!(pkt.len(), UDP_HEADER_LEN + UDP_WRITE_CHUNK_HDR_LEN + payload.len());
+        assert_eq!(u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]), PAULINE_MAGIC);
+        assert_eq!(u16::from_le_bytes([pkt[4], pkt[5]]), 0x0042);
+        assert_eq!(pkt[6], CMD_WRITE_FLUX_CHUNK);
+        assert_eq!(u16::from_le_bytes([pkt[7], pkt[8]]), 0x1234); // session_id
+        assert_eq!(u16::from_le_bytes([pkt[9], pkt[10]]), 2); // chunk_seq
+        assert_eq!(u16::from_le_bytes([pkt[11], pkt[12]]), 5); // total_chunks
+        assert_eq!(u32::from_le_bytes([pkt[13], pkt[14], pkt[15], pkt[16]]), 2400); // offset
+        assert_eq!(u16::from_le_bytes([pkt[17], pkt[18]]), payload.len() as u16); // chunk_len
+        assert_eq!(
+            u32::from_le_bytes([pkt[19], pkt[20], pkt[21], pkt[22]]),
+            crc32_ieee(payload)
+        );
+        assert_eq!(&pkt[23..], payload);
+
+        let exec_pkt = build_write_flux_packet(0x0043, 0x1234, 54321, true, false, 0);
+        assert_eq!(exec_pkt.len(), UDP_HEADER_LEN + 9);
+        assert_eq!(exec_pkt[6], CMD_WRITE_FLUX);
+        assert_eq!(u16::from_le_bytes([exec_pkt[7], exec_pkt[8]]), 0x1234);
+        assert_eq!(u32::from_le_bytes([exec_pkt[9], exec_pkt[10], exec_pkt[11], exec_pkt[12]]), 54321);
+        assert_eq!(exec_pkt[13], 1); // cue_at_index
+        assert_eq!(exec_pkt[14], 0); // terminate_at_index
+        assert_eq!(exec_pkt[15], 0); // flags
+
+        // Decode 16-byte WRITE_FLUX response
+        let mut raw_resp = [0u8; UDP_WRITE_RESP_LEN];
+        raw_resp[0..4].copy_from_slice(&PAULINE_MAGIC.to_le_bytes());
+        raw_resp[4..6].copy_from_slice(&0x0043u16.to_le_bytes());
+        raw_resp[6] = CMD_WRITE_FLUX;
+        raw_resp[7] = STATUS_OK;
+        raw_resp[8..12].copy_from_slice(&42_000u32.to_le_bytes());
+        raw_resp[12..16].copy_from_slice(&201_500u32.to_le_bytes());
+        let decoded = decode_write_response(&raw_resp).expect("valid write response");
+        assert_eq!(decoded.seq, 0x0043);
+        assert_eq!(decoded.status, STATUS_OK);
+        assert_eq!(decoded.transitions_or_missing, 42_000);
+        assert_eq!(decoded.duration_us, 201_500);
+    }
+
+    #[test]
+    fn test_pauline_write_flux_loopback_missing_chunk_retransmit_and_wprot() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = server.local_addr().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut dropped_chunk1_once = false;
+            let mut received_chunks: Vec<Option<Vec<u8>>> = Vec::new();
+            let mut write_count = 0u32;
+
+            loop {
+                let (n, peer) = server.recv_from(&mut buf).expect("recv");
+                assert!(n >= UDP_HEADER_LEN);
+                let seq = u16::from_le_bytes([buf[4], buf[5]]);
+                let op = buf[6];
+
+                match op {
+                    CMD_LOCK_HW | CMD_UNLOCK_HW => {
+                        let mut reply = Vec::with_capacity(UDP_RESPONSE_LEN);
+                        reply.extend_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply.extend_from_slice(&seq.to_le_bytes());
+                        reply.push(op);
+                        reply.push(STATUS_OK);
+                        reply.push(if op == CMD_LOCK_HW { PAULINE_PROTO_VERSION } else { 0 });
+                        server.send_to(&reply, peer).expect("send ctrl reply");
+                        if op == CMD_UNLOCK_HW {
+                            break;
+                        }
+                    }
+                    CMD_WRITE_FLUX_CHUNK => {
+                        let chunk_seq = u16::from_le_bytes([buf[9], buf[10]]) as usize;
+                        let total_chunks = u16::from_le_bytes([buf[11], buf[12]]) as usize;
+                        let chunk_len = u16::from_le_bytes([buf[17], buf[18]]) as usize;
+                        let expected_crc = u32::from_le_bytes([buf[19], buf[20], buf[21], buf[22]]);
+                        let payload = &buf[23..23 + chunk_len];
+                        assert_eq!(crc32_ieee(payload), expected_crc);
+
+                        if received_chunks.len() != total_chunks {
+                            received_chunks = vec![None; total_chunks];
+                        }
+                        // Simulate dropping chunk 1 on the first pass to test targeted retransmission
+                        if chunk_seq == 1 && !dropped_chunk1_once {
+                            dropped_chunk1_once = true;
+                            continue;
+                        }
+                        received_chunks[chunk_seq] = Some(payload.to_vec());
+
+                        let mut reply = Vec::with_capacity(UDP_RESPONSE_LEN);
+                        reply.extend_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply.extend_from_slice(&seq.to_le_bytes());
+                        reply.push(op);
+                        reply.push(STATUS_OK);
+                        reply.push(0);
+                        server.send_to(&reply, peer).expect("send chunk ack");
+                    }
+                    CMD_WRITE_FLUX => {
+                        let flags = buf[15];
+                        let mut reply = [0u8; UDP_WRITE_RESP_LEN];
+                        reply[0..4].copy_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply[4..6].copy_from_slice(&seq.to_le_bytes());
+                        reply[6] = CMD_WRITE_FLUX;
+
+                        if (flags & WRITE_FLAG_DC_ERASE) != 0 {
+                            // Verify DC erase returns WPROT on this call
+                            reply[7] = STATUS_ERR_WPROT;
+                        } else if let Some(missing) = received_chunks.iter().position(|c| c.is_none()) {
+                            reply[7] = STATUS_ERR_MISSING_CHUNK;
+                            reply[8..12].copy_from_slice(&(missing as u32).to_le_bytes());
+                        } else {
+                            write_count += 1;
+                            reply[7] = if write_count == 1 { STATUS_OK } else { STATUS_ERR_WPROT };
+                            reply[8..12].copy_from_slice(&5000u32.to_le_bytes());
+                            reply[12..16].copy_from_slice(&200_000u32.to_le_bytes());
+                        }
+                        server.send_to(&reply, peer).expect("send write reply");
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut client = PaulineBackend::connect(&addr.to_string()).expect("connect");
+
+        // Build non-trivial flux pattern (~5000 transitions) so LZ4 output spans multiple 1200B chunks
+        let mut flux = Vec::with_capacity(5000);
+        let mut lfsr: u32 = 0xACE1;
+        for _ in 0..5000 {
+            let bit = ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1;
+            lfsr = (lfsr >> 1) | (bit << 15);
+            flux.push(144 + (lfsr % 288));
+        }
+
+        // First write: chunk 1 is dropped by mock server -> client retransmits chunk 1 -> Ok(true)
+        assert!(client.write_flux(&flux, true, false).expect("write_flux ok"));
+
+        // Second write: mock server returns STATUS_ERR_WPROT -> Ok(false)
+        assert!(!client.write_flux(&flux, true, false).expect("write_flux wprot"));
+
+        // Erase track: mock server returns STATUS_ERR_WPROT -> Ok(false)
+        assert!(!client.erase_track(15_840_000).expect("erase_track wprot"));
+
+        client.shutdown();
+        handle.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn test_pauline_write_flux_and_read_back_loopback() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = server.local_addr().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut written_raw = Vec::new();
+            let mut comp_buf = Vec::new();
+
+            loop {
+                let (n, peer) = server.recv_from(&mut buf).expect("recv");
+                assert!(n >= UDP_HEADER_LEN);
+                let seq = u16::from_le_bytes([buf[4], buf[5]]);
+                let op = buf[6];
+
+                match op {
+                    CMD_LOCK_HW | CMD_UNLOCK_HW => {
+                        let mut reply = Vec::with_capacity(UDP_RESPONSE_LEN);
+                        reply.extend_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply.extend_from_slice(&seq.to_le_bytes());
+                        reply.push(op);
+                        reply.push(STATUS_OK);
+                        reply.push(if op == CMD_LOCK_HW { PAULINE_PROTO_VERSION } else { 0 });
+                        server.send_to(&reply, peer).expect("send ctrl reply");
+                        if op == CMD_UNLOCK_HW {
+                            break;
+                        }
+                    }
+                    CMD_WRITE_FLUX_CHUNK => {
+                        let chunk_len = u16::from_le_bytes([buf[17], buf[18]]) as usize;
+                        comp_buf.extend_from_slice(&buf[23..23 + chunk_len]);
+                        let mut reply = Vec::with_capacity(UDP_RESPONSE_LEN);
+                        reply.extend_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply.extend_from_slice(&seq.to_le_bytes());
+                        reply.push(op);
+                        reply.push(STATUS_OK);
+                        reply.push(0);
+                        server.send_to(&reply, peer).expect("send chunk ack");
+                    }
+                    CMD_WRITE_FLUX => {
+                        let uncomp_len = u32::from_le_bytes([buf[9], buf[10], buf[11], buf[12]]) as usize;
+                        written_raw = lz4_flex::block::decompress(&comp_buf, uncomp_len)
+                            .expect("decompress written flux");
+                        let mut reply = [0u8; UDP_WRITE_RESP_LEN];
+                        reply[0..4].copy_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply[4..6].copy_from_slice(&seq.to_le_bytes());
+                        reply[6] = CMD_WRITE_FLUX;
+                        reply[7] = STATUS_OK;
+                        reply[8..12].copy_from_slice(&128u32.to_le_bytes());
+                        reply[12..16].copy_from_slice(&200_000u32.to_le_bytes());
+                        server.send_to(&reply, peer).expect("send write reply");
+                    }
+                    CMD_READ_FLUX => {
+                        let comp = lz4_flex::block::compress(&written_raw);
+                        let crc = crc32_ieee(&comp);
+                        let mut pkt = Vec::with_capacity(UDP_FLUX_HDR_LEN + comp.len());
+                        pkt.extend_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        pkt.extend_from_slice(&seq.to_le_bytes());
+                        pkt.push(CMD_READ_FLUX);
+                        pkt.push(STATUS_OK);
+                        pkt.extend_from_slice(&0u16.to_le_bytes());
+                        pkt.extend_from_slice(&1u16.to_le_bytes());
+                        pkt.extend_from_slice(&(written_raw.len() as u32).to_le_bytes());
+                        pkt.extend_from_slice(&(comp.len() as u16).to_le_bytes());
+                        pkt.extend_from_slice(&crc.to_le_bytes());
+                        pkt.extend_from_slice(&PAULINE_SAMPLE_FREQ_HZ.to_le_bytes());
+                        pkt.extend_from_slice(&comp);
+                        server.send_to(&pkt, peer).expect("send read-back flux");
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut client = PaulineBackend::connect(&addr.to_string()).expect("connect");
+        let input_flux = vec![144u32, 216, 288, 144, 216, 288];
+        let captured = client
+            .write_flux_and_read_back(&input_flux, true, false, 2, 420)
+            .expect("write_flux_and_read_back")
+            .expect("not write protected");
+        assert_eq!(captured.flux, input_flux);
+        client.shutdown();
+        handle.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn test_preencoded_pauline_track_and_terminate_at_index_flag() {
+        let input_flux = vec![144u32, 216, 288, 144, 216, 288];
+        let pre = PreencodedPaulineTrack::from_flux_72mhz(&input_flux).expect("preencode");
+        assert!(pre.uncompressed_len > 0);
+        assert!(!pre.compressed.is_empty());
+
+        let exec_pkt = build_write_flux_packet(0x0055, 0x0007, pre.uncompressed_len, true, true, 0);
+        assert_eq!(exec_pkt[13], 1); // cue_at_index = true
+        assert_eq!(exec_pkt[14], 1); // terminate_at_index = true
+        assert_eq!(exec_pkt[15], 0); // flags = 0
     }
 }

@@ -15,7 +15,7 @@ pub use crate::backend::gw::{
     query_write_protect,
 };
 use crate::backend::{
-    pauline::{pauline_step_delay_for_profile, PaulineBackend},
+    pauline::{pauline_step_delay_for_profile, PaulineBackend, PreencodedPaulineTrack},
     FloppyHardwareBackend,
 };
 
@@ -4006,12 +4006,18 @@ pub fn execute_format_track_single(
         let _ = tx_status.send(status.clone());
 
         let diag = read_and_decode_track_diagnostic(port, target_track, status, tx_status);
-        let expected = status.disk_format.expected_sector_count(status.bitrate, diag.sectors.len() as u8);
+        let sectors_found = diag.sectors.len();
+        let expected = status.disk_format.expected_sector_count(status.bitrate, sectors_found as u8);
         let valid_sectors = diag.on_track_count as u8;
         let crc_errors = diag.crc_err_count as u8;
         let quality_pct = diag.alignment_pct.round().clamp(0.0, 100.0) as u8;
 
-        let pass_ok = valid_sectors >= expected && crc_errors == 0;
+        // Immediately fail verification when no sectors were decoded on a track expecting sectors
+        let pass_ok = if sectors_found == 0 && expected > 0 {
+            false
+        } else {
+            expected > 0 && valid_sectors >= expected && crc_errors == 0
+        };
 
         if let Some(ref mut p) = status.format_progress {
             p.verified_sectors = valid_sectors;
@@ -4026,6 +4032,14 @@ pub fn execute_format_track_single(
 
         if pass_ok {
             verified_ok = true;
+            break;
+        }
+        if sectors_found == 0 && expected > 0 {
+            status.log_msg = format!(
+                "Verify T{:02} H{} FAILED immediately: 0/{} sectors found (NO DATA)",
+                target_track, target_head, expected
+            );
+            let _ = tx_status.send(status.clone());
             break;
         }
     }
@@ -4739,10 +4753,9 @@ fn handle_pauline_command(
         }
         HwCmd::PanicReset => {
             while rx_cmd.try_recv().is_ok() {}
-            let _ = backend.motor_off();
-            let _ = backend.select_side(0);
-            let _ = backend.select_drive(status.drive_unit);
+            let _ = backend.panic_reset();
             status.motor_on = false;
+            status.drive_select = false;
             status.analyzing = false;
             status.mode = DisplayMode::None;
             status.activity = HwActivity::Idle;
@@ -4756,12 +4769,13 @@ fn handle_pauline_command(
             status.sectors.clear();
             status.sectors_known = false;
             status.format_progress = None;
-            status.log_msg = String::from("PANIC RESET (Pauline): Motor OFF & head reset to Side 0");
+            status.log_msg = String::from("PANIC RESET (Pauline): WGATE OFF, Motor OFF & drives deselected");
             let _ = tx_status.send(status.clone());
         }
         HwCmd::Stop => {
             let _ = backend.motor_off();
             status.motor_on = false;
+            status.drive_select = false;
             status.analyzing = false;
             status.mode = DisplayMode::None;
             status.activity = HwActivity::Stopped;
@@ -4785,6 +4799,7 @@ fn handle_pauline_command(
                         status.activity = HwActivity::Idle;
                         status.log_msg = String::from("Motor ON (Pauline)");
                     } else {
+                        status.drive_select = false;
                         status.index = false;
                         status.analyzing = false;
                         status.mode = DisplayMode::None;
@@ -4813,6 +4828,7 @@ fn handle_pauline_command(
                             status.activity = HwActivity::Idle;
                             status.log_msg = String::from("Motor ON (Pauline)");
                         } else {
+                            status.drive_select = false;
                             status.index = false;
                             status.analyzing = false;
                             status.mode = DisplayMode::None;
@@ -5309,17 +5325,1269 @@ fn handle_pauline_command(
             }
             let _ = tx_status.send(status.clone());
         }
-        HwCmd::FormatTrack { .. }
-        | HwCmd::FormatDisk { .. }
-        | HwCmd::EraseTrack { .. }
-        | HwCmd::EraseDisk { .. } => {
-            status.log_msg = String::from(
-                "Pauline Jalon 2: Flux Read/Analyze/RPM active (Write/Format comes in Jalon 3)",
+        HwCmd::FormatTrack { track, head_sel, verify, fs_mode } => {
+            let mut track_buffer = MfmTrackBuffer::new();
+            let _ = execute_pauline_format_track(
+                backend,
+                status,
+                track,
+                head_sel,
+                verify,
+                fs_mode,
+                rx_cmd,
+                tx_status,
+                &mut track_buffer,
+            );
+        }
+        HwCmd::FormatDisk { range, head_sel, verify, fs_mode } => {
+            let mut track_buffer = MfmTrackBuffer::new();
+            let _ = execute_pauline_format_disk(
+                backend,
+                status,
+                range,
+                head_sel,
+                verify,
+                fs_mode,
+                rx_cmd,
+                tx_status,
+                &mut track_buffer,
+            );
+        }
+        HwCmd::EraseTrack { track, head_sel } => {
+            let _ = execute_pauline_erase_track(
+                backend,
+                status,
+                track,
+                head_sel,
+                rx_cmd,
+                tx_status,
+            );
+        }
+        HwCmd::EraseDisk { range, head_sel } => {
+            let _ = execute_pauline_erase_disk(
+                backend,
+                status,
+                range,
+                head_sel,
+                rx_cmd,
+                tx_status,
+            );
+        }
+    }
+    should_exit
+}
+
+/// Hybrid Intelligent Mode constants for Pauline FPGA + Ethernet formatting
+const PAULINE_HYBRID_MIN_QUALITY_PCT: u8 = 75;
+const PAULINE_FORMAT_STEP_SETTLE_MS: u64 = 20;
+const PAULINE_VERIFY_300RPM_MS: u16 = 235;
+const PAULINE_VERIFY_360RPM_MS: u16 = 195;
+const PAULINE_DC_ERASE_300RPM_TICKS_72MHZ: u32 = 205 * 72_000;
+const PAULINE_DC_ERASE_360RPM_TICKS_72MHZ: u32 = 170 * 72_000;
+
+/// Pre-generates and LZ4-compresses all 50 MHz MFM flux tracks in memory before starting
+/// the Pauline formatting loop to eliminate CPU synthesis latency between passes.
+fn preencode_pauline_format_tracks(
+    preset: PresetProfile,
+    range: TrackRange,
+    heads: &[u8],
+    fs_mode: FsInitMode,
+    track_buffer: &mut MfmTrackBuffer,
+) -> Result<HashMap<(u8, u8), PreencodedPaulineTrack>, String> {
+    let cap = (range.count() as usize) * heads.len();
+    let mut cache = HashMap::with_capacity(cap);
+    for cyl in range.start..=range.end {
+        for &head in heads {
+            MfmTrackEncoder::encode_track_into_with_fs(preset, cyl, head, fs_mode, track_buffer);
+            FluxSynthesizer::bits_to_flux_ticks_for_preset(
+                &track_buffer.bits,
+                preset,
+                cyl,
+                &mut track_buffer.flux_ticks,
+            );
+            let encoded = PreencodedPaulineTrack::from_flux_72mhz(&track_buffer.flux_ticks)?;
+            cache.insert((cyl, head), encoded);
+        }
+    }
+    Ok(cache)
+}
+
+/// Executes a Hybrid Intelligent low-level format and calibrated Read-After-Write verification
+/// on a single cylinder/head via Pauline UDP:
+/// - Pass 1 (nominal fast): INDEX-synced write (`cue_at_index=true`, `terminate_at_index=true`),
+///   followed by calibrated Read-After-Write (`235 ms` @ 300 RPM / `195 ms` @ 360 RPM) checking:
+///   (a) 100% expected sectors, (b) 0 CRC-16 errors, (c) exact `(Cyl, Head)`, (d) MFM quality >= 75%.
+/// - Smart DC Erase recovery: on verification failure, up to 2 retries each preceded by
+///   magnetic DC erase (`205 ms` @ 300 RPM / `170 ms` @ 360 RPM).
+/// - Mechanical settling is ONLY applied on cylinder change (`needs_seek == true`), never on `H0 -> H1`.
+#[allow(clippy::too_many_arguments)]
+fn execute_pauline_format_track_single(
+    backend: &mut PaulineBackend,
+    status: &mut DriveStatus,
+    target_track: u8,
+    target_head: u8,
+    verify: bool,
+    fs_mode: FsInitMode,
+    _rx_cmd: &Receiver<HwCmd>,
+    tx_status: &Sender<DriveStatus>,
+    track_buffer: &mut MfmTrackBuffer,
+    preencoded: Option<&PreencodedPaulineTrack>,
+    needs_seek: bool,
+) -> bool {
+    status.bitrate = status.preset.target_data_rate();
+    status.density = status.bitrate == 500;
+    status.disk_format = status.preset.format_profile();
+    status.analyzing = false;
+    status.mode = DisplayMode::Format;
+    status.activity = HwActivity::Formatting;
+    status.write_protect = false;
+    status.write_protected = false;
+
+    // 1. Ensure motor ON & spindle stabilized
+    if !status.motor_on {
+        if let Err(e) = backend.motor_on() {
+            status.log_msg = format!("Pauline Format motor_on error: {}", e);
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+        status.motor_on = true;
+        status.drive_select = true;
+        status.has_disk = true;
+        thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
+    }
+
+    // 2. Step carriage ONLY on cylinder change (mechanical settling applied strictly on STEP)
+    if needs_seek {
+        let phys_cyl = target_track.saturating_mul(status.step_mode.multiplier());
+        match backend.seek_track(phys_cyl) {
+            Ok(trk00) => {
+                status.track = target_track;
+                status.target_track = target_track;
+                status.trk0 = trk00;
+            }
+            Err(e) => {
+                status.log_msg = format!("Pauline Format seek error: {}", e);
+                let _ = tx_status.send(status.clone());
+                return false;
+            }
+        }
+        thread::sleep(Duration::from_millis(PAULINE_FORMAT_STEP_SETTLE_MS));
+    }
+
+    // Electronic head switch only (no mechanical settling on H0 -> H1)
+    if let Err(e) = backend.select_side(target_head) {
+        status.log_msg = format!("Pauline Format select_side error: {}", e);
+        let _ = tx_status.send(status.clone());
+        return false;
+    }
+    status.head = target_head;
+    thread::sleep(Duration::from_millis(HEAD_SWITCH_SETTLE_MS));
+
+    // 3. Use pre-encoded LZ4 50 MHz track from RAM (or synthesize on the fly if not cached)
+    let owned_encoded;
+    let encoded_track: &PreencodedPaulineTrack = if let Some(enc) = preencoded {
+        enc
+    } else {
+        MfmTrackEncoder::encode_track_into_with_fs(
+            status.preset,
+            target_track,
+            target_head,
+            fs_mode,
+            track_buffer,
+        );
+        FluxSynthesizer::bits_to_flux_ticks_for_preset(
+            &track_buffer.bits,
+            status.preset,
+            target_track,
+            &mut track_buffer.flux_ticks,
+        );
+        match PreencodedPaulineTrack::from_flux_72mhz(&track_buffer.flux_ticks) {
+            Ok(enc) => {
+                owned_encoded = enc;
+                &owned_encoded
+            }
+            Err(e) => {
+                status.log_msg = format!(
+                    "Pauline Format pre-encode T{:02} H{} error: {}",
+                    target_track, target_head, e
+                );
+                let _ = tx_status.send(status.clone());
+                return false;
+            }
+        }
+    };
+
+    let is_360_rpm = (status.preset.target_rpm() - 360.0).abs() < 1.0;
+    let verify_duration_ms = if is_360_rpm {
+        PAULINE_VERIFY_360RPM_MS
+    } else {
+        PAULINE_VERIFY_300RPM_MS
+    };
+    let dc_erase_ticks = if is_360_rpm {
+        PAULINE_DC_ERASE_360RPM_TICKS_72MHZ
+    } else {
+        PAULINE_DC_ERASE_300RPM_TICKS_72MHZ
+    };
+
+    let start_time = Instant::now();
+    let mut verified_ok = false;
+    // Pass 1 (nominal) + up to 2 DC-Erase recovery attempts
+    let max_attempts = if verify { 3 } else { 1 };
+
+    for attempt in 0..max_attempts {
+        let step = if attempt == 0 {
+            FormatStep::Writing
+        } else {
+            FormatStep::Retrying
+        };
+
+        status.log_msg = if attempt == 0 {
+            format!(
+                "Pauline Hybrid Format T{:02} H{} (Pass 1 INDEX-sync 50 MHz)...",
+                target_track, target_head
+            )
+        } else {
+            format!(
+                "Pauline Hybrid Recovery T{:02} H{}: DC Erase + Rewrite ({}/2)...",
+                target_track, target_head, attempt
+            )
+        };
+
+        let (tot_tracks, tot_heads, tot_passes, comp_passes, prev_elapsed, prev_eta, prev_start_time) =
+            if let Some(ref p) = status.format_progress {
+                (
+                    p.total_tracks,
+                    p.total_heads,
+                    p.total_passes,
+                    p.completed_passes,
+                    p.elapsed_secs,
+                    p.eta_secs,
+                    p.start_time,
+                )
+            } else {
+                (1, 1, 1, 0, 0.0, 0.0, None)
+            };
+
+        let prog = FormatProgress {
+            current_track: target_track,
+            current_head: target_head,
+            total_tracks: tot_tracks,
+            total_heads: tot_heads,
+            step,
+            completed_passes: comp_passes,
+            total_passes: tot_passes,
+            verification_ok: false,
+            retry_count: attempt,
+            quality_pct: 100,
+            crc_errors: 0,
+            verified_sectors: 0,
+            expected_sectors: status
+                .preset
+                .format_profile()
+                .expected_sector_count(status.bitrate, 0),
+            elapsed_secs: if tot_passes > 1 {
+                prev_elapsed
+            } else {
+                start_time.elapsed().as_secs_f64()
+            },
+            eta_secs: prev_eta,
+            message: status.log_msg.clone(),
+            start_time: prev_start_time.or_else(|| Some(std::time::SystemTime::now())),
+        };
+        status.format_progress = Some(prog);
+        let _ = tx_status.send(status.clone());
+
+        // Smart DC Erase pre-wipe on recovery attempts (attempt >= 1)
+        if attempt > 0 {
+            if let Some(ref mut p) = status.format_progress {
+                p.step = FormatStep::Erasing;
+                p.message = format!(
+                    "DC Erase pre-wipe ({} ms) before retry {}/2...",
+                    if is_360_rpm { 170 } else { 205 },
+                    attempt
+                );
+            }
+            let _ = tx_status.send(status.clone());
+
+            match backend.erase_track(dc_erase_ticks) {
+                Ok(true) => {}
+                Ok(false) => {
+                    status.write_protect = true;
+                    status.write_protected = true;
+                    status.log_msg = format!(
+                        "Format Track {:02} H{} FAILED: Disk is WRITE-PROTECTED! (Pauline)",
+                        target_track, target_head
+                    );
+                    if let Some(ref mut p) = status.format_progress {
+                        p.step = FormatStep::Error;
+                        p.message = "Write Protected".to_string();
+                    }
+                    let _ = tx_status.send(status.clone());
+                    return false;
+                }
+                Err(e) => {
+                    status.log_msg = format!(
+                        "Pauline DC Erase recovery T{:02} H{} error: {}",
+                        target_track, target_head, e
+                    );
+                    let _ = tx_status.send(status.clone());
+                    if attempt + 1 >= max_attempts {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if !verify {
+            match backend.write_preencoded_flux(encoded_track, true, true) {
+                Ok(true) => {
+                    verified_ok = true;
+                    if let Some(ref mut p) = status.format_progress {
+                        p.verification_ok = true;
+                        p.verified_sectors = status
+                            .preset
+                            .format_profile()
+                            .expected_sector_count(status.bitrate, 0);
+                        p.expected_sectors = p.verified_sectors;
+                        if p.total_passes <= 1 {
+                            p.elapsed_secs = start_time.elapsed().as_secs_f64();
+                        }
+                    }
+                    break;
+                }
+                Ok(false) => {
+                    status.write_protect = true;
+                    status.write_protected = true;
+                    status.log_msg = format!(
+                        "Format Track {:02} H{} FAILED: Disk is WRITE-PROTECTED! (Pauline)",
+                        target_track, target_head
+                    );
+                    if let Some(ref mut p) = status.format_progress {
+                        p.step = FormatStep::Error;
+                        p.message = "Write Protected".to_string();
+                    }
+                    let _ = tx_status.send(status.clone());
+                    return false;
+                }
+                Err(e) => {
+                    status.log_msg = format!(
+                        "Pauline Format Track {:02} H{} error: {}",
+                        target_track, target_head, e
+                    );
+                    if let Some(ref mut p) = status.format_progress {
+                        p.step = FormatStep::Error;
+                        p.message = e;
+                    }
+                    let _ = tx_status.send(status.clone());
+                    return false;
+                }
+            }
+        }
+
+        // 4. Write (INDEX-synced, terminate_at_index=true) + Calibrated Read-After-Write (~1.17 rev)
+        let write_read_res = backend.write_preencoded_flux_and_read_back(
+            encoded_track,
+            true,
+            true,
+            1,
+            verify_duration_ms,
+        );
+
+        let decoded_gw = match write_read_res {
+            Ok(Some(flux)) => flux,
+            Ok(None) => {
+                status.write_protect = true;
+                status.write_protected = true;
+                status.log_msg = format!(
+                    "Format Track {:02} H{} FAILED: Disk is WRITE-PROTECTED! (Pauline)",
+                    target_track, target_head
+                );
+                if let Some(ref mut p) = status.format_progress {
+                    p.step = FormatStep::Error;
+                    p.message = "Write Protected".to_string();
+                }
+                let _ = tx_status.send(status.clone());
+                return false;
+            }
+            Err(e) => {
+                status.log_msg = format!(
+                    "Pauline Format/Verify Track {:02} H{} error: {}",
+                    target_track, target_head, e
+                );
+                if let Some(ref mut p) = status.format_progress {
+                    p.step = FormatStep::Error;
+                    p.message = e;
+                }
+                let _ = tx_status.send(status.clone());
+                if attempt + 1 >= max_attempts {
+                    return false;
+                }
+                continue;
+            }
+        };
+
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Verifying;
+            p.message = format!(
+                "Verifying sectors, CRC-16, (C,H) & MFM quality ({} ms)...",
+                verify_duration_ms
+            );
+        }
+
+        let diag = decode_flux_to_track_diagnostic(decoded_gw, target_track, status, tx_status);
+        let sectors_found = diag.sectors.len();
+        let expected = status
+            .disk_format
+            .expected_sector_count(status.bitrate, sectors_found as u8);
+        let valid_sectors = diag.on_track_count as u8;
+        let crc_errors = diag.crc_err_count as u8;
+        let cyl_mismatches = diag
+            .sectors
+            .iter()
+            .filter(|s| s.cyl != target_track)
+            .count();
+        let head_mismatches = diag
+            .sectors
+            .iter()
+            .filter(|s| s.head != target_head)
+            .count();
+        let quality_pct = diag
+            .pll_quality_pct
+            .unwrap_or_else(|| diag.alignment_pct.round().clamp(0.0, 100.0) as u8);
+
+        // Strict Hybrid verification: immediately fail if sectors_found == 0 with expected > 0;
+        // otherwise require (a) 100% sectors, (b) 0 CRC-16, (c) exact (Cyl, Head), (d) Q >= 75%
+        let pass_ok = if sectors_found == 0 && expected > 0 {
+            false
+        } else {
+            expected > 0
+                && valid_sectors >= expected
+                && crc_errors == 0
+                && cyl_mismatches == 0
+                && head_mismatches == 0
+                && quality_pct >= PAULINE_HYBRID_MIN_QUALITY_PCT
+        };
+
+        if let Some(ref mut p) = status.format_progress {
+            p.verified_sectors = valid_sectors;
+            p.expected_sectors = expected;
+            p.crc_errors = crc_errors;
+            p.quality_pct = quality_pct;
+            p.verification_ok = pass_ok;
+            if p.total_passes <= 1 {
+                p.elapsed_secs = start_time.elapsed().as_secs_f64();
+            }
+        }
+
+        if pass_ok {
+            verified_ok = true;
+            break;
+        } else if sectors_found == 0 && expected > 0 {
+            status.log_msg = format!(
+                "Pauline Verify T{:02} H{} FAILED immediately: 0/{} sectors found (NO DATA)",
+                target_track, target_head, expected
+            );
+            let _ = tx_status.send(status.clone());
+            break;
+        } else {
+            status.log_msg = format!(
+                "Pauline Verify T{:02} H{} fail (attempt {}/{}): {}/{} sect, {} CRC, {} cyl/{} head err, Q={}% (< {}%)",
+                target_track,
+                target_head,
+                attempt + 1,
+                max_attempts,
+                valid_sectors,
+                expected,
+                crc_errors,
+                cyl_mismatches,
+                head_mismatches,
+                quality_pct,
+                PAULINE_HYBRID_MIN_QUALITY_PCT
             );
             let _ = tx_status.send(status.clone());
         }
     }
-    should_exit
+
+    if verified_ok {
+        status.log_msg = format!(
+            "Pauline Track {:02} Head {} Format {}(Q: {}%, CRC: 0 errors)",
+            target_track,
+            target_head,
+            if verify { "& Verification SUCCESS " } else { "SUCCESS " },
+            status.format_progress.as_ref().map(|p| p.quality_pct).unwrap_or(100)
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Completed;
+            if p.total_passes <= 1 {
+                p.completed_passes = 1;
+                p.elapsed_secs = start_time.elapsed().as_secs_f64();
+            }
+            p.message = if verify {
+                "Track Format Verified OK".to_string()
+            } else {
+                "Track Format Written OK".to_string()
+            };
+        }
+    } else {
+        status.log_msg = format!(
+            "Pauline Track {:02} Head {} Format FAILED after {} attempts",
+            target_track, target_head, max_attempts
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Error;
+            p.message = format!("Verification failed after {} attempts", max_attempts);
+        }
+    }
+    let _ = tx_status.send(status.clone());
+    verified_ok
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_pauline_format_track(
+    backend: &mut PaulineBackend,
+    status: &mut DriveStatus,
+    target_track: u8,
+    head_sel: HeadSelection,
+    verify: bool,
+    fs_mode: FsInitMode,
+    rx_cmd: &Receiver<HwCmd>,
+    tx_status: &Sender<DriveStatus>,
+    track_buffer: &mut MfmTrackBuffer,
+) -> bool {
+    status.bitrate = status.preset.target_data_rate();
+    status.density = status.bitrate == 500;
+    status.disk_format = status.preset.format_profile();
+    status.analyzing = false;
+    status.mode = DisplayMode::Format;
+    status.activity = HwActivity::Formatting;
+    status.write_protect = false;
+    status.write_protected = false;
+
+    let heads = head_sel.heads();
+    let total_heads = heads.len() as u8;
+    let total_passes = total_heads as u16;
+
+    // Pre-generate and LZ4-compress 50 MHz tracks in RAM before starting hardware loop
+    let preencoded_map = match preencode_pauline_format_tracks(
+        status.preset,
+        TrackRange {
+            start: target_track,
+            end: target_track,
+        },
+        heads,
+        fs_mode,
+        track_buffer,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            status.log_msg = format!("Pauline Track {:02} pre-encode error: {}", target_track, e);
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+    };
+
+    if !status.motor_on {
+        if let Err(e) = backend.motor_on() {
+            status.log_msg = format!("Pauline Format motor_on error: {}", e);
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+        status.motor_on = true;
+        status.drive_select = true;
+        status.has_disk = true;
+        thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
+    }
+
+    let mut completed_passes = 0u16;
+    let start_time = Instant::now();
+
+    for (head_idx, &head) in heads.iter().enumerate() {
+        while let Ok(cmd) = rx_cmd.try_recv() {
+            match cmd {
+                HwCmd::Stop => {
+                    status.activity = HwActivity::Stopped;
+                    status.log_msg = String::from("Track Formatting ABORTED by user (Pauline)");
+                    if let Some(ref mut p) = status.format_progress {
+                        p.step = FormatStep::Idle;
+                        p.message = "Format aborted by user".to_string();
+                    }
+                    let _ = tx_status.send(status.clone());
+                    return false;
+                }
+                HwCmd::PanicReset | HwCmd::Exit => {
+                    let _ = backend.panic_reset();
+                    status.motor_on = false;
+                    status.drive_select = false;
+                    status.mode = DisplayMode::None;
+                    status.activity = HwActivity::Stopped;
+                    status.log_msg = String::from("Track Formatting ABORTED by user (Pauline)");
+                    if let Some(ref mut p) = status.format_progress {
+                        p.step = FormatStep::Idle;
+                        p.message = "Format aborted by user".to_string();
+                    }
+                    let _ = tx_status.send(status.clone());
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(ref mut p) = status.format_progress {
+            p.current_track = target_track;
+            p.current_head = head;
+            p.total_tracks = 1;
+            p.total_heads = total_heads;
+            p.total_passes = total_passes;
+            p.completed_passes = completed_passes;
+        }
+
+        let ok = execute_pauline_format_track_single(
+            backend,
+            status,
+            target_track,
+            head,
+            verify,
+            fs_mode,
+            rx_cmd,
+            tx_status,
+            track_buffer,
+            preencoded_map.get(&(target_track, head)),
+            head_idx == 0,
+        );
+        if !ok {
+            return false;
+        }
+
+        completed_passes += 1;
+        if let Some(ref mut p) = status.format_progress {
+            p.completed_passes = completed_passes;
+            p.elapsed_secs = start_time.elapsed().as_secs_f64();
+        }
+    }
+
+    status.log_msg = format!(
+        "Pauline Track {:02} Format {} (SUCCESS, {:.1}s)",
+        target_track,
+        head_sel.conf_label(),
+        start_time.elapsed().as_secs_f64()
+    );
+    let _ = tx_status.send(status.clone());
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_pauline_format_disk(
+    backend: &mut PaulineBackend,
+    status: &mut DriveStatus,
+    range: TrackRange,
+    head_sel: HeadSelection,
+    verify: bool,
+    fs_mode: FsInitMode,
+    rx_cmd: &Receiver<HwCmd>,
+    tx_status: &Sender<DriveStatus>,
+    track_buffer: &mut MfmTrackBuffer,
+) -> bool {
+    status.bitrate = status.preset.target_data_rate();
+    status.density = status.bitrate == 500;
+    status.disk_format = status.preset.format_profile();
+    status.analyzing = false;
+    status.mode = DisplayMode::Format;
+    status.activity = HwActivity::Formatting;
+    status.write_protect = false;
+    status.write_protected = false;
+
+    let total_tracks = range.count();
+    let heads = head_sel.heads();
+    let total_heads = heads.len() as u8;
+    let total_passes = (total_tracks as u16) * (total_heads as u16);
+
+    // Pre-generate & LZ4-compress all 50 MHz MFM streams in memory before starting format loop
+    status.log_msg = format!(
+        "Pauline Hybrid: Pre-generating & LZ4-compressing {} faces in RAM...",
+        total_passes
+    );
+    let _ = tx_status.send(status.clone());
+
+    let preencoded_map = match preencode_pauline_format_tracks(
+        status.preset,
+        range,
+        heads,
+        fs_mode,
+        track_buffer,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            status.log_msg = format!("Pauline Format Disk pre-encode error: {}", e);
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+    };
+
+    if !status.motor_on {
+        if let Err(e) = backend.motor_on() {
+            status.log_msg = format!("Pauline Format Disk motor_on error: {}", e);
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+        status.motor_on = true;
+        status.drive_select = true;
+        status.has_disk = true;
+        thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
+    }
+
+    let mut completed_passes = 0u16;
+    let start_time = Instant::now();
+    let start_sys_time = std::time::SystemTime::now();
+
+    status.format_progress = Some(FormatProgress {
+        current_track: range.start,
+        current_head: heads.first().copied().unwrap_or(0),
+        total_tracks,
+        total_heads,
+        step: FormatStep::Writing,
+        completed_passes: 0,
+        total_passes,
+        verification_ok: false,
+        retry_count: 0,
+        quality_pct: 100,
+        crc_errors: 0,
+        verified_sectors: 0,
+        expected_sectors: status
+            .preset
+            .format_profile()
+            .expected_sector_count(status.bitrate, 0),
+        elapsed_secs: 0.0,
+        eta_secs: 0.0,
+        message: format!(
+            "Pauline Hybrid Format (Tracks {:02}..{:02}, {}, {} faces cached)...",
+            range.start,
+            range.end,
+            head_sel.conf_label(),
+            preencoded_map.len()
+        ),
+        start_time: Some(start_sys_time),
+    });
+    let _ = tx_status.send(status.clone());
+
+    for cyl in range.start..=range.end {
+        for (head_idx, &head) in heads.iter().enumerate() {
+            while let Ok(cmd) = rx_cmd.try_recv() {
+                match cmd {
+                    HwCmd::Stop => {
+                        status.activity = HwActivity::Stopped;
+                        status.log_msg = String::from("Disk Formatting ABORTED by user (Pauline)");
+                        if let Some(ref mut p) = status.format_progress {
+                            p.step = FormatStep::Idle;
+                            p.message = "Format aborted by user".to_string();
+                        }
+                        let _ = tx_status.send(status.clone());
+                        return false;
+                    }
+                    HwCmd::PanicReset | HwCmd::Exit => {
+                        let _ = backend.panic_reset();
+                        status.motor_on = false;
+                        status.drive_select = false;
+                        status.mode = DisplayMode::None;
+                        status.activity = HwActivity::Stopped;
+                        status.log_msg = String::from("Disk Formatting ABORTED by user (Pauline)");
+                        if let Some(ref mut p) = status.format_progress {
+                            p.step = FormatStep::Idle;
+                            p.message = "Format aborted by user".to_string();
+                        }
+                        let _ = tx_status.send(status.clone());
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+
+            let elapsed = start_time.elapsed().as_secs_f64();
+            let eta = if completed_passes > 0 {
+                (elapsed / completed_passes as f64)
+                    * (total_passes.saturating_sub(completed_passes) as f64)
+            } else {
+                (total_passes as f64) * (if verify { 0.55 } else { 0.25 })
+            };
+
+            if let Some(ref mut p) = status.format_progress {
+                p.current_track = cyl;
+                p.current_head = head;
+                p.total_tracks = total_tracks;
+                p.total_heads = total_heads;
+                p.total_passes = total_passes;
+                p.completed_passes = completed_passes;
+                p.elapsed_secs = elapsed;
+                p.eta_secs = eta;
+            }
+
+            // Mechanical seek + settling ONLY on cylinder change (head_idx == 0), NEVER on H0 -> H1
+            let ok = execute_pauline_format_track_single(
+                backend,
+                status,
+                cyl,
+                head,
+                verify,
+                fs_mode,
+                rx_cmd,
+                tx_status,
+                track_buffer,
+                preencoded_map.get(&(cyl, head)),
+                head_idx == 0,
+            );
+            if !ok && status.write_protect {
+                return false;
+            }
+
+            completed_passes += 1;
+            if let Some(ref mut p) = status.format_progress {
+                p.current_track = cyl;
+                p.current_head = head;
+                p.completed_passes = completed_passes;
+                p.elapsed_secs = start_time.elapsed().as_secs_f64();
+            }
+            let _ = tx_status.send(status.clone());
+        }
+    }
+
+    let _ = backend.seek_track(0);
+    status.track = 0;
+    status.target_track = 0;
+    status.trk0 = true;
+    thread::sleep(Duration::from_millis(PAULINE_FORMAT_STEP_SETTLE_MS));
+
+    let elapsed = start_time.elapsed().as_secs_f64();
+    status.log_msg = format!(
+        "Pauline Hybrid Format COMPLETED! (Tracks {:02}..{:02}, {} tracks, {}, total {:.1}s)",
+        range.start,
+        range.end,
+        total_tracks,
+        head_sel.conf_label(),
+        elapsed
+    );
+    if let Some(ref mut p) = status.format_progress {
+        p.step = FormatStep::Completed;
+        p.current_track = 0;
+        p.current_head = 0;
+        p.completed_passes = total_passes;
+        p.verification_ok = true;
+        p.elapsed_secs = elapsed;
+        p.eta_secs = 0.0;
+        p.message = "Format Completed OK".to_string();
+    }
+    let _ = tx_status.send(status.clone());
+    true
+}
+
+fn execute_pauline_erase_track_single(
+    backend: &mut PaulineBackend,
+    status: &mut DriveStatus,
+    target_track: u8,
+    target_head: u8,
+    _rx_cmd: &Receiver<HwCmd>,
+    tx_status: &Sender<DriveStatus>,
+) -> bool {
+    status.bitrate = status.preset.target_data_rate();
+    status.density = status.bitrate == 500;
+    status.disk_format = status.preset.format_profile();
+    status.analyzing = false;
+    status.mode = DisplayMode::Erase;
+    status.activity = HwActivity::Erasing;
+    status.write_protect = false;
+    status.write_protected = false;
+
+    if !status.motor_on {
+        if let Err(e) = backend.motor_on() {
+            status.log_msg = format!("Pauline Erase motor_on error: {}", e);
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+        status.motor_on = true;
+        status.drive_select = true;
+        status.has_disk = true;
+        thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
+    }
+
+    let phys_cyl = target_track.saturating_mul(status.step_mode.multiplier());
+    match backend.seek_track(phys_cyl) {
+        Ok(trk00) => {
+            status.track = target_track;
+            status.target_track = target_track;
+            status.trk0 = trk00;
+        }
+        Err(e) => {
+            status.log_msg = format!("Pauline Erase seek error: {}", e);
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+    }
+    thread::sleep(Duration::from_millis(FORMAT_HEAD_SETTLE_MS));
+
+    if let Err(e) = backend.select_side(target_head) {
+        status.log_msg = format!("Pauline Erase select_side error: {}", e);
+        let _ = tx_status.send(status.clone());
+        return false;
+    }
+    status.head = target_head;
+    thread::sleep(Duration::from_millis(FORMAT_HEAD_SWITCH_SETTLE_MS));
+
+    let start_time = Instant::now();
+    status.log_msg = format!(
+        "Pauline Erasing Track {:02} Head {} (DC Flux Wipe)...",
+        target_track, target_head
+    );
+
+    let (tot_tracks, tot_heads, tot_passes, comp_passes, prev_elapsed, prev_eta, prev_start_time) =
+        if let Some(ref p) = status.format_progress {
+            (
+                p.total_tracks,
+                p.total_heads,
+                p.total_passes,
+                p.completed_passes,
+                p.elapsed_secs,
+                p.eta_secs,
+                p.start_time,
+            )
+        } else {
+            (1, 1, 1, 0, 0.0, 0.0, None)
+        };
+
+    status.format_progress = Some(FormatProgress {
+        current_track: target_track,
+        current_head: target_head,
+        total_tracks: tot_tracks,
+        total_heads: tot_heads,
+        step: FormatStep::Erasing,
+        completed_passes: comp_passes,
+        total_passes: tot_passes,
+        verification_ok: false,
+        retry_count: 0,
+        quality_pct: 100,
+        crc_errors: 0,
+        verified_sectors: 0,
+        expected_sectors: 0,
+        elapsed_secs: if tot_passes > 1 { prev_elapsed } else { 0.0 },
+        eta_secs: prev_eta,
+        message: status.log_msg.clone(),
+        start_time: prev_start_time.or_else(|| Some(std::time::SystemTime::now())),
+    });
+    let _ = tx_status.send(status.clone());
+
+    let erase_ticks = if status.preset.target_rpm() == 360.0 {
+        13_200_000
+    } else {
+        15_840_000
+    };
+
+    let erase_ok = match backend.erase_track(erase_ticks) {
+        Ok(true) => true,
+        Ok(false) => {
+            status.write_protect = true;
+            status.write_protected = true;
+            status.log_msg = format!(
+                "Erase Track {:02} H{} FAILED: Write Protected! (Pauline)",
+                target_track, target_head
+            );
+            if let Some(ref mut p) = status.format_progress {
+                p.step = FormatStep::Error;
+                p.message = "Write Protected".to_string();
+            }
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+        Err(e) => {
+            status.log_msg = format!(
+                "Pauline Erase Track {:02} H{} error: {}",
+                target_track, target_head, e
+            );
+            if let Some(ref mut p) = status.format_progress {
+                p.step = FormatStep::Error;
+                p.message = e;
+            }
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+    };
+
+    if erase_ok {
+        status.log_msg = format!(
+            "Pauline Track {:02} Head {} DC Flux Erase SUCCESS",
+            target_track, target_head
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Completed;
+            if p.total_passes <= 1 {
+                p.completed_passes = 1;
+                p.elapsed_secs = start_time.elapsed().as_secs_f64();
+            }
+            p.verification_ok = true;
+            p.message = "Track Erase Completed OK".to_string();
+        }
+    }
+    let _ = tx_status.send(status.clone());
+    erase_ok
+}
+
+fn execute_pauline_erase_track(
+    backend: &mut PaulineBackend,
+    status: &mut DriveStatus,
+    target_track: u8,
+    head_sel: HeadSelection,
+    rx_cmd: &Receiver<HwCmd>,
+    tx_status: &Sender<DriveStatus>,
+) -> bool {
+    status.bitrate = status.preset.target_data_rate();
+    status.density = status.bitrate == 500;
+    status.disk_format = status.preset.format_profile();
+    status.analyzing = false;
+    status.mode = DisplayMode::Erase;
+    status.activity = HwActivity::Erasing;
+    status.write_protect = false;
+    status.write_protected = false;
+
+    let heads = head_sel.heads();
+    let total_heads = heads.len() as u8;
+    let total_passes = total_heads as u16;
+
+    if !status.motor_on {
+        if let Err(e) = backend.motor_on() {
+            status.log_msg = format!("Pauline Erase motor_on error: {}", e);
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+        status.motor_on = true;
+        status.drive_select = true;
+        status.has_disk = true;
+        thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
+    }
+
+    let mut completed_passes = 0u16;
+    let start_time = Instant::now();
+
+    for &head in heads {
+        while let Ok(cmd) = rx_cmd.try_recv() {
+            match cmd {
+                HwCmd::Stop => {
+                    status.activity = HwActivity::Stopped;
+                    status.log_msg = String::from("Track Erasing ABORTED by user (Pauline)");
+                    if let Some(ref mut p) = status.format_progress {
+                        p.step = FormatStep::Idle;
+                        p.message = "Erase aborted by user".to_string();
+                    }
+                    let _ = tx_status.send(status.clone());
+                    return false;
+                }
+                HwCmd::PanicReset | HwCmd::Exit => {
+                    let _ = backend.panic_reset();
+                    status.motor_on = false;
+                    status.mode = DisplayMode::None;
+                    status.activity = HwActivity::Stopped;
+                    status.log_msg = String::from("Track Erasing ABORTED by user (Pauline)");
+                    if let Some(ref mut p) = status.format_progress {
+                        p.step = FormatStep::Idle;
+                        p.message = "Erase aborted by user".to_string();
+                    }
+                    let _ = tx_status.send(status.clone());
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(ref mut p) = status.format_progress {
+            p.current_track = target_track;
+            p.current_head = head;
+            p.total_tracks = 1;
+            p.total_heads = total_heads;
+            p.total_passes = total_passes;
+            p.completed_passes = completed_passes;
+        }
+
+        if !execute_pauline_erase_track_single(backend, status, target_track, head, rx_cmd, tx_status) {
+            return false;
+        }
+
+        completed_passes += 1;
+        if let Some(ref mut p) = status.format_progress {
+            p.completed_passes = completed_passes;
+            p.elapsed_secs = start_time.elapsed().as_secs_f64();
+        }
+    }
+
+    status.log_msg = format!(
+        "Pauline Track {:02} DC Flux Erase {} (SUCCESS, {:.1}s)",
+        target_track,
+        head_sel.conf_label(),
+        start_time.elapsed().as_secs_f64()
+    );
+    let _ = tx_status.send(status.clone());
+    true
+}
+
+fn execute_pauline_erase_disk(
+    backend: &mut PaulineBackend,
+    status: &mut DriveStatus,
+    range: TrackRange,
+    head_sel: HeadSelection,
+    rx_cmd: &Receiver<HwCmd>,
+    tx_status: &Sender<DriveStatus>,
+) -> bool {
+    status.bitrate = status.preset.target_data_rate();
+    status.density = status.bitrate == 500;
+    status.disk_format = status.preset.format_profile();
+    status.analyzing = false;
+    status.mode = DisplayMode::Erase;
+    status.activity = HwActivity::Erasing;
+    status.write_protect = false;
+    status.write_protected = false;
+
+    let total_tracks = range.count();
+    let heads = head_sel.heads();
+    let total_heads = heads.len() as u8;
+    let total_passes = (total_tracks as u16) * (total_heads as u16);
+
+    if !status.motor_on {
+        if let Err(e) = backend.motor_on() {
+            status.log_msg = format!("Pauline Erase Disk motor_on error: {}", e);
+            let _ = tx_status.send(status.clone());
+            return false;
+        }
+        status.motor_on = true;
+        status.drive_select = true;
+        status.has_disk = true;
+        thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
+    }
+
+    let mut completed_passes = 0u16;
+    let start_time = Instant::now();
+    let start_sys_time = std::time::SystemTime::now();
+
+    status.format_progress = Some(FormatProgress {
+        current_track: range.start,
+        current_head: heads.first().copied().unwrap_or(0),
+        total_tracks,
+        total_heads,
+        step: FormatStep::Erasing,
+        completed_passes: 0,
+        total_passes,
+        verification_ok: false,
+        retry_count: 0,
+        quality_pct: 100,
+        crc_errors: 0,
+        verified_sectors: 0,
+        expected_sectors: 0,
+        elapsed_secs: 0.0,
+        eta_secs: 0.0,
+        message: format!(
+            "Pauline Starting DC Erase (Tracks {:02}..{:02}, {})...",
+            range.start,
+            range.end,
+            head_sel.conf_label()
+        ),
+        start_time: Some(start_sys_time),
+    });
+    let _ = tx_status.send(status.clone());
+
+    for cyl in range.start..=range.end {
+        for &head in heads {
+            while let Ok(cmd) = rx_cmd.try_recv() {
+                match cmd {
+                    HwCmd::Stop => {
+                        status.activity = HwActivity::Stopped;
+                        status.log_msg = String::from("Disk Erasing ABORTED by user (Pauline)");
+                        if let Some(ref mut p) = status.format_progress {
+                            p.step = FormatStep::Idle;
+                            p.message = "Erase aborted by user".to_string();
+                        }
+                        let _ = tx_status.send(status.clone());
+                        return false;
+                    }
+                    HwCmd::PanicReset | HwCmd::Exit => {
+                        let _ = backend.panic_reset();
+                        status.motor_on = false;
+                        status.mode = DisplayMode::None;
+                        status.activity = HwActivity::Stopped;
+                        status.log_msg = String::from("Disk Erasing ABORTED by user (Pauline)");
+                        if let Some(ref mut p) = status.format_progress {
+                            p.step = FormatStep::Idle;
+                            p.message = "Erase aborted by user".to_string();
+                        }
+                        let _ = tx_status.send(status.clone());
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+
+            let elapsed = start_time.elapsed().as_secs_f64();
+            let eta = if completed_passes > 0 {
+                (elapsed / completed_passes as f64)
+                    * (total_passes.saturating_sub(completed_passes) as f64)
+            } else {
+                (total_passes as f64) * 0.35
+            };
+
+            if let Some(ref mut p) = status.format_progress {
+                p.current_track = cyl;
+                p.current_head = head;
+                p.total_tracks = total_tracks;
+                p.total_heads = total_heads;
+                p.total_passes = total_passes;
+                p.completed_passes = completed_passes;
+                p.elapsed_secs = elapsed;
+                p.eta_secs = eta;
+            }
+
+            let ok = execute_pauline_erase_track_single(
+                backend,
+                status,
+                cyl,
+                head,
+                rx_cmd,
+                tx_status,
+            );
+            if !ok && status.write_protect {
+                return false;
+            }
+
+            completed_passes += 1;
+            if let Some(ref mut p) = status.format_progress {
+                p.current_track = cyl;
+                p.current_head = head;
+                p.completed_passes = completed_passes;
+                p.elapsed_secs = start_time.elapsed().as_secs_f64();
+            }
+            let _ = tx_status.send(status.clone());
+        }
+    }
+
+    let _ = backend.seek_track(0);
+    status.track = 0;
+    status.target_track = 0;
+    status.trk0 = true;
+    thread::sleep(Duration::from_millis(FORMAT_HEAD_SETTLE_MS));
+
+    let elapsed = start_time.elapsed().as_secs_f64();
+    status.log_msg = format!(
+        "Pauline DC Flux Erase COMPLETED! (Tracks {:02}..{:02}, {} tracks, {}, total {:.1}s)",
+        range.start,
+        range.end,
+        total_tracks,
+        head_sel.conf_label(),
+        elapsed
+    );
+    if let Some(ref mut p) = status.format_progress {
+        p.step = FormatStep::Completed;
+        p.current_track = 0;
+        p.current_head = 0;
+        p.completed_passes = total_passes;
+        p.verification_ok = true;
+        p.elapsed_secs = elapsed;
+        p.eta_secs = 0.0;
+        p.message = "Erase Completed OK".to_string();
+    }
+    let _ = tx_status.send(status.clone());
+    true
 }
 
 fn pauline_hw_loop(

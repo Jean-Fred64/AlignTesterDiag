@@ -624,6 +624,23 @@ impl FloppyHardwareBackend for GreaseweazleBackend {
         Ok(())
     }
 
+    fn write_flux(
+        &mut self,
+        flux_ticks_72mhz: &[u32],
+        cue_at_index: bool,
+        _terminate_at_index: bool,
+    ) -> Result<bool, String> {
+        let mut gw_bytes = Vec::with_capacity(flux_ticks_72mhz.len() + 16);
+        crate::hw::FluxSynthesizer::flux_ticks_to_gw_bytes(flux_ticks_72mhz, &mut gw_bytes);
+        gw_write_flux(&mut self.port, &gw_bytes, cue_at_index)
+            .map_err(|e| format!("GW write_flux I/O error: {}", e))
+    }
+
+    fn erase_track(&mut self, duration_ticks_72mhz: u32) -> Result<bool, String> {
+        gw_erase_flux(&mut self.port, duration_ticks_72mhz)
+            .map_err(|e| format!("GW erase_track I/O error: {}", e))
+    }
+
     fn shutdown(&mut self) {
         shutdown_drive(&mut self.port, self.drive_unit);
         self.motor_on = false;

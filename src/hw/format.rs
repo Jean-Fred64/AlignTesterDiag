@@ -11,10 +11,10 @@ use crate::hw::protocol::PresetProfile;
 #[allow(dead_code)]
 pub const GW_SAMPLE_FREQ_HZ: f64 = 72_000_000.0;
 
-/// Write pre-compensation timing shift: 125 nanoseconds (9 ticks @ 72 MHz)
+/// Write pre-compensation timing shift: 125 nanoseconds (9 ticks @ 72 MHz, 6 ticks = 120 ns @ 50 MHz)
 pub const WRITE_PRECOMP_TICKS: u32 = 9;
 
-/// Inner track threshold for write pre-compensation (> Cylinder 40)
+/// Inner track threshold for write pre-compensation (>= Cylinder 40)
 pub const WRITE_PRECOMP_MIN_CYL: u8 = 40;
 
 // ============================================================================
@@ -222,7 +222,9 @@ impl MfmTrackEncoder {
                 Self::encode_amiga_track(cyl, head, fs_mode, &mut buffer.bits, &mut last_bit);
             }
             PresetProfile::Pc35Hd => {
-                // IBM PC 1.44M HD: 18 sectors, 512B, Gap1=80, Gap2=22, Gap3=84, Gap4b=approx 650, 500 kbps @ 300 RPM
+                // IBM PC 1.44M HD: 18 sectors, 512B, Gap1=80, Gap2=22, Gap3=84, 500 kbps @ 300 RPM
+                // 1 rev @ 300 RPM = 200,000 MFM bit cells (200.0 ms). Target 198,500 MFM bits (198.5 ms)
+                // so Gap 4b (~482 bytes of 0x4E) leaves >= 1.5 ms safety margin before next INDEX.
                 Self::encode_ibm_track(
                     preset,
                     cyl,
@@ -233,13 +235,14 @@ impl MfmTrackEncoder {
                     22,
                     84,
                     fs_mode,
-                    100_000,
+                    198_500,
                     &mut buffer.bits,
                     &mut last_bit,
                 );
             }
             PresetProfile::Pc35Dd => {
-                // IBM PC 720K DD: 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=54, Gap4b=approx 600, 250 kbps @ 300 RPM
+                // IBM PC 720K DD: 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=54, 250 kbps @ 300 RPM
+                // 1 rev @ 300 RPM = 100,000 MFM bit cells (200.0 ms). Target 99,250 MFM bits (198.5 ms).
                 Self::encode_ibm_track(
                     preset,
                     cyl,
@@ -250,13 +253,14 @@ impl MfmTrackEncoder {
                     22,
                     54,
                     fs_mode,
-                    50_000,
+                    99_250,
                     &mut buffer.bits,
                     &mut last_bit,
                 );
             }
             PresetProfile::Pc525Hd => {
-                // 5.25" HD (1.2M): 15 sectors, 512B, Gap1=80, Gap2=22, Gap3=84, 500 kbps @ 360 RPM (~83,333 bits)
+                // 5.25" HD (1.2M): 15 sectors, 512B, Gap1=80, Gap2=22, Gap3=84, 500 kbps @ 360 RPM
+                // 1 rev @ 360 RPM = 166,667 MFM bit cells (166.67 ms). Target 165,000 MFM bits (165.0 ms).
                 Self::encode_ibm_track(
                     preset,
                     cyl,
@@ -267,13 +271,14 @@ impl MfmTrackEncoder {
                     22,
                     84,
                     fs_mode,
-                    83_333,
+                    165_000,
                     &mut buffer.bits,
                     &mut last_bit,
                 );
             }
             PresetProfile::Pc525DdOnHd => {
-                // 5.25" DD on HD (360K @ 360 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=54, 300 kbps @ 360 RPM (~50,000 bits)
+                // 5.25" DD on HD (360K @ 360 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=54, 300 kbps @ 360 RPM
+                // 1 rev @ 360 RPM = 100,000 MFM bit cells (166.67 ms). Target 99,000 MFM bits (165.0 ms).
                 Self::encode_ibm_track(
                     preset,
                     cyl,
@@ -284,13 +289,14 @@ impl MfmTrackEncoder {
                     22,
                     54,
                     fs_mode,
-                    50_000,
+                    99_000,
                     &mut buffer.bits,
                     &mut last_bit,
                 );
             }
             PresetProfile::Pc525Dd => {
-                // 5.25" DD (360K @ 300 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=54, 250 kbps @ 300 RPM (~50,000 bits)
+                // 5.25" DD (360K @ 300 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=54, 250 kbps @ 300 RPM
+                // 1 rev @ 300 RPM = 100,000 MFM bit cells (200.0 ms). Target 99,250 MFM bits (198.5 ms).
                 Self::encode_ibm_track(
                     preset,
                     cyl,
@@ -301,7 +307,7 @@ impl MfmTrackEncoder {
                     22,
                     54,
                     fs_mode,
-                    50_000,
+                    99_250,
                     &mut buffer.bits,
                     &mut last_bit,
                 );
@@ -318,7 +324,7 @@ impl MfmTrackEncoder {
                     22,
                     54,
                     fs_mode,
-                    50_000,
+                    99_250,
                     &mut buffer.bits,
                     &mut last_bit,
                 );
@@ -335,7 +341,7 @@ impl MfmTrackEncoder {
                     22,
                     54,
                     fs_mode,
-                    50_000,
+                    99_250,
                     &mut buffer.bits,
                     &mut last_bit,
                 );
@@ -355,7 +361,7 @@ impl MfmTrackEncoder {
         gap2_len: usize,
         gap3_len: usize,
         fs_mode: FsInitMode,
-        nominal_rev_bits: usize,
+        target_track_mfm_bits: usize,
         bits: &mut Vec<bool>,
         last_bit: &mut bool,
     ) {
@@ -424,9 +430,9 @@ impl MfmTrackEncoder {
         }
 
         // 3. Gap 4b (Lead-out & Index Splice Area)
-        // Add splice margin (~1.5% extra) to ensure complete revolution coverage
-        let target_len = nominal_rev_bits + (nominal_rev_bits / 64);
-        while bits.len() < target_len {
+        // Pad with 0x4E up to target_track_mfm_bits (198.5 ms @ 300 RPM / 165.0 ms @ 360 RPM)
+        // so the full MFM track fits cleanly inside one revolution with >= 1.5 ms margin before INDEX.
+        while bits.len() + 16 <= target_track_mfm_bits {
             Self::push_mfm_byte(bits, 0x4E, last_bit);
         }
     }
@@ -671,31 +677,42 @@ impl FluxSynthesizer {
             out_flux.push(count * tick_unit);
         }
 
-        // 2. Apply Write Pre-compensation if cylinder > 40
-        if cyl > WRITE_PRECOMP_MIN_CYL && out_flux.len() >= 2 {
+        // 2. Apply symmetric Write Pre-compensation for inner tracks (cyl >= 40).
+        // Compute per-interval signed deltas from the un-modified intervals so adjacent
+        // patterns (e.g. 3T-2T-3T and 2T-3T-2T) are compensated symmetrically with zero
+        // cumulative timing drift across the track.
+        if cyl >= WRITE_PRECOMP_MIN_CYL && out_flux.len() >= 2 {
             let t2_nominal = 2 * tick_unit;
             let t3_nominal = 3 * tick_unit;
-            let precomp = WRITE_PRECOMP_TICKS;
+            let precomp = WRITE_PRECOMP_TICKS as i32;
 
             let len = out_flux.len();
+            let mut deltas = vec![0i32; len];
+
             for i in 0..len - 1 {
                 let curr = out_flux[i];
                 let next = out_flux[i + 1];
 
-                let is_curr_2t = (curr as i32 - t2_nominal as i32).abs() <= 5;
-                let is_next_2t = (next as i32 - t2_nominal as i32).abs() <= 5;
+                // Short interval (2T, or 1T for 110/011 doublets) adjacent to wide interval (>= 3T)
+                let is_curr_short = curr <= t2_nominal + 5;
+                let is_next_short = next <= t2_nominal + 5;
                 let is_curr_wide = curr >= t3_nominal - 5;
                 let is_next_wide = next >= t3_nominal - 5;
 
-                if is_curr_2t && is_next_wide {
+                if is_curr_short && is_next_wide {
                     // Transition between curr and next is shifted EARLY (-precomp on curr, +precomp on next)
-                    out_flux[i] = curr.saturating_sub(precomp);
-                    out_flux[i + 1] = next.saturating_add(precomp);
-                } else if is_curr_wide && is_next_2t {
+                    deltas[i] -= precomp;
+                    deltas[i + 1] += precomp;
+                } else if is_curr_wide && is_next_short {
                     // Transition between curr and next is shifted LATE (+precomp on curr, -precomp on next)
-                    out_flux[i] = curr.saturating_add(precomp);
-                    out_flux[i + 1] = next.saturating_sub(precomp);
+                    deltas[i] += precomp;
+                    deltas[i + 1] -= precomp;
                 }
+            }
+
+            for i in 0..len {
+                let adjusted = (out_flux[i] as i32) + deltas[i];
+                out_flux[i] = adjusted.max(1) as u32;
             }
         }
     }
@@ -860,6 +877,53 @@ mod tests {
         // With precomp: 2T followed by 4T is shifted early (-9 ticks on 2T, +9 ticks on 4T)
         assert_eq!(flux_inner[0], 144 - WRITE_PRECOMP_TICKS);
         assert_eq!(flux_inner[1], 288 + WRITE_PRECOMP_TICKS);
+        assert_eq!(
+            flux_outer.iter().sum::<u32>(),
+            flux_inner.iter().sum::<u32>(),
+            "Precompensation must preserve total track duration"
+        );
+    }
+
+    #[test]
+    fn test_write_precompensation_symmetric_at_cyl_40() {
+        // Pattern 3T, 2T, 3T: 1 001 01 001
+        let bits_323 = vec![true, false, false, true, false, true, false, false, true];
+        let mut flux_39 = Vec::new();
+        let mut flux_40 = Vec::new();
+        FluxSynthesizer::bits_to_flux_ticks(&bits_323, 500, 39, &mut flux_39);
+        FluxSynthesizer::bits_to_flux_ticks(&bits_323, 500, 40, &mut flux_40);
+
+        assert_eq!(flux_39, vec![216, 144, 216]);
+        assert_eq!(
+            flux_40,
+            vec![
+                216 + WRITE_PRECOMP_TICKS,
+                144 - 2 * WRITE_PRECOMP_TICKS,
+                216 + WRITE_PRECOMP_TICKS
+            ]
+        );
+        assert_eq!(flux_39.iter().sum::<u32>(), flux_40.iter().sum::<u32>());
+
+        // Pattern 2T, 3T, 2T: 1 01 001 01
+        let bits_232 = vec![true, false, true, false, false, true, false, true];
+        let mut flux_232_39 = Vec::new();
+        let mut flux_232_40 = Vec::new();
+        FluxSynthesizer::bits_to_flux_ticks(&bits_232, 500, 39, &mut flux_232_39);
+        FluxSynthesizer::bits_to_flux_ticks(&bits_232, 500, 40, &mut flux_232_40);
+
+        assert_eq!(flux_232_39, vec![144, 216, 144]);
+        assert_eq!(
+            flux_232_40,
+            vec![
+                144 - WRITE_PRECOMP_TICKS,
+                216 + 2 * WRITE_PRECOMP_TICKS,
+                144 - WRITE_PRECOMP_TICKS
+            ]
+        );
+        assert_eq!(
+            flux_232_39.iter().sum::<u32>(),
+            flux_232_40.iter().sum::<u32>()
+        );
     }
 
     #[test]
@@ -930,10 +994,22 @@ mod tests {
     #[test]
     fn test_ibm_pc_hd_144m_track_synthesis_and_lengths() {
         let mut buffer = MfmTrackBuffer::new();
-        FluxSynthesizer::synthesize_track(PresetProfile::Pc35Hd, 20, 0, &mut buffer);
+        FluxSynthesizer::synthesize_track(PresetProfile::Pc35Hd, 45, 0, &mut buffer);
 
-        // 100,000 nominal bits + ~1.5% splice = >= 100,000 bits
-        assert!(buffer.bits.len() >= 100_000, "Bitstream must be at least 100k bits, got {}", buffer.bits.len());
+        // Full 1.44M HD track with Gap 4b fits comfortably inside 198.5 ms (<= 198,500 MFM bits @ 500 kbps)
+        // leaving >= 1.5 ms safety margin before next INDEX @ 300 RPM (and ~1.37 ms @ 300.2 RPM).
+        assert!(
+            (198_000..=198_500).contains(&buffer.bits.len()),
+            "1.44M HD bitstream must be 198.0..=198.5 ms (198,000..=198,500 MFM bits), got {}",
+            buffer.bits.len()
+        );
+        let total_ticks_72mhz: u64 = buffer.flux_ticks.iter().map(|&t| t as u64).sum();
+        let total_ms = (total_ticks_72mhz as f64) / 72_000.0;
+        assert!(
+            (198.0..=198.5).contains(&total_ms),
+            "1.44M HD flux duration must be 198.0..=198.5 ms, got {:.3} ms",
+            total_ms
+        );
         assert!(!buffer.flux_ticks.is_empty());
         assert!(!buffer.gw_flux_bytes.is_empty());
         // Must terminate with [0x00, 0x00]
@@ -976,5 +1052,43 @@ mod tests {
 
         FluxSynthesizer::synthesize_track(PresetProfile::Cpc30Data, 0, 0, &mut buffer);
         assert!(buffer.bits.len() >= 50_000);
+    }
+
+    #[test]
+    fn test_fat12_boot_sector_x86_stub_and_signature() {
+        use crate::hw::fs::build_fat12_boot_sector;
+
+        let pc_presets = [
+            PresetProfile::Pc35Hd,
+            PresetProfile::Pc35Dd,
+            PresetProfile::Pc525Hd,
+            PresetProfile::Pc525Dd,
+            PresetProfile::Pc525DdOnHd,
+        ];
+
+        for preset in pc_presets {
+            let mut sector = [0u8; 512];
+            build_fat12_boot_sector(preset, &mut sector);
+
+            // Starts with JMP SHORT 0x3E; NOP
+            assert_eq!(&sector[0x00..=0x02], &[0xEB, 0x3C, 0x90]);
+            // OEM ID "MSDOS5.0"
+            assert_eq!(&sector[0x03..=0x0A], b"MSDOS5.0");
+            // Authentic x86 16-bit boot prologue at 0x3E:
+            // CLI; XOR AX, AX; MOV DS, AX; MOV SS, AX; MOV SP, 7C00h; STI
+            assert_eq!(
+                &sector[0x3E..0x49],
+                &[0xFA, 0x33, 0xC0, 0x8E, 0xD8, 0x8E, 0xD0, 0xBC, 0x00, 0x7C, 0xFB]
+            );
+            // Contains standard "Non-System disk" message
+            let needle = b"Non-System disk";
+            assert!(
+                sector[0x3E..0x1FE].windows(needle.len()).any(|w| w == needle),
+                "Boot sector for {:?} must contain \"Non-System disk\"",
+                preset
+            );
+            // Ends with 0x55 0xAA boot signature
+            assert_eq!(&sector[0x1FE..=0x1FF], &[0x55, 0xAA]);
+        }
     }
 }

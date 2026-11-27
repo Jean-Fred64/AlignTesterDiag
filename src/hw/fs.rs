@@ -193,6 +193,110 @@ fn chs_to_lba(cyl: u8, head: u8, sec_id: u8, secs_per_track: u16, num_heads: u16
     (c * num_heads + h) * secs_per_track + s
 }
 
+/// Builds a valid 512-byte MS-DOS 5.0/6.22 FAT12 boot sector with exact BPB geometry
+/// and an authentic 16-bit x86 non-system boot stub (offsets 0x3E..=0x1FD).
+pub fn build_fat12_boot_sector(preset: PresetProfile, out: &mut [u8; 512]) {
+    let geom = DosGeometry::for_preset(preset);
+
+    // Sector 0: DOS Boot Sector (BPB)
+    out.fill(0x00);
+    // Jump instruction: EB 3C 90 (JMP SHORT 0x3E; NOP) [0x00..0x02]
+    out[0] = 0xEB;
+    out[1] = 0x3C;
+    out[2] = 0x90;
+    // OEM Name: "MSDOS5.0" [0x03..0x0A] (8 bytes)
+    out[3..11].copy_from_slice(b"MSDOS5.0");
+    // Bytes per sector [0x0B..0x0C] (512 -> 0x00, 0x02)
+    out[11..13].copy_from_slice(&geom.bytes_per_sec.to_le_bytes());
+    // Sectors per cluster [0x0D]
+    out[13] = geom.secs_per_cluster;
+    // Reserved sectors [0x0E..0x0F] (1 -> 0x01, 0x00)
+    out[14..16].copy_from_slice(&geom.reserved_secs.to_le_bytes());
+    // Number of FATs [0x10] (2)
+    out[16] = geom.num_fats;
+    // Root entries [0x11..0x12]
+    out[17..19].copy_from_slice(&geom.root_entries.to_le_bytes());
+    // Total sectors 16-bit [0x13..0x14]
+    out[19..21].copy_from_slice(&geom.total_secs.to_le_bytes());
+    // Media Descriptor [0x15]
+    out[21] = geom.media_desc;
+    // Sectors per FAT [0x16..0x17]
+    out[22..24].copy_from_slice(&geom.secs_per_fat.to_le_bytes());
+    // Sectors per track [0x18..0x19]
+    out[24..26].copy_from_slice(&geom.secs_per_track.to_le_bytes());
+    // Number of heads [0x1A..0x1B] (2 -> 0x02, 0x00)
+    out[26..28].copy_from_slice(&geom.num_heads.to_le_bytes());
+    // Hidden sectors 32-bit [0x1C..0x1F] (0)
+    out[28..32].copy_from_slice(&0u32.to_le_bytes());
+    // Total sectors 32-bit [0x20..0x23] (0)
+    out[32..36].copy_from_slice(&0u32.to_le_bytes());
+    // Physical drive number [0x24] (0x00 = Floppy A:)
+    out[36] = 0x00;
+    // Reserved / Current head [0x25] (0x00)
+    out[37] = 0x00;
+    // Extended Boot Signature [0x26] (0x29)
+    out[38] = 0x29;
+    // Volume Serial ID [0x27..0x2A] (0x12, 0x34, 0x56, 0x78)
+    out[39..43].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    // Volume Label [0x2B..0x35] (11 bytes)
+    out[43..54].copy_from_slice(geom.vol_label);
+    // File System Type [0x36..0x3D] (8 bytes: "FAT12   ")
+    out[54..62].copy_from_slice(b"FAT12   ");
+
+    // Authentic 16-bit x86 real-mode non-system boot stub at offset 0x3E (loaded at 0000:7C3E):
+    //   0x7C3E: FA          CLI
+    //   0x7C3F: 33 C0       XOR  AX, AX
+    //   0x7C41: 8E D8       MOV  DS, AX
+    //   0x7C43: 8E D0       MOV  SS, AX
+    //   0x7C45: BC 00 7C    MOV  SP, 7C00h
+    //   0x7C48: FB          STI
+    //   0x7C49: FC          CLD
+    //   0x7C4A: BE 61 7C    MOV  SI, 7C61h    ; offset of ASCII message
+    //   0x7C4D: BB 07 00    MOV  BX, 0007h    ; page 0, attribute 0x07
+    // print_loop (0x7C50):
+    //   0x7C50: AC          LODSB
+    //   0x7C51: 0A C0       OR   AL, AL
+    //   0x7C53: 74 06       JZ   wait_key     ; -> 0x7C5B
+    //   0x7C55: B4 0E       MOV  AH, 0Eh      ; BIOS teletype output
+    //   0x7C57: CD 10       INT  10h
+    //   0x7C59: EB F5       JMP  SHORT print_loop ; -> 0x7C50
+    // wait_key (0x7C5B):
+    //   0x7C5B: 33 C0       XOR  AX, AX       ; AH=00h: wait for keystroke
+    //   0x7C5D: CD 16       INT  16h
+    //   0x7C5F: CD 19       INT  19h          ; reboot / bootstrap loader
+    const BOOT_STUB_OFFSET: usize = 0x3E;
+    const BOOT_STUB: [u8; 35] = [
+        0xFA,                   // CLI
+        0x33, 0xC0,             // XOR AX, AX
+        0x8E, 0xD8,             // MOV DS, AX
+        0x8E, 0xD0,             // MOV SS, AX
+        0xBC, 0x00, 0x7C,       // MOV SP, 7C00h
+        0xFB,                   // STI
+        0xFC,                   // CLD
+        0xBE, 0x61, 0x7C,       // MOV SI, 7C61h (0x7C00 + 0x3E + 35)
+        0xBB, 0x07, 0x00,       // MOV BX, 0007h
+        0xAC,                   // LODSB
+        0x0A, 0xC0,             // OR AL, AL
+        0x74, 0x06,             // JZ +6 (0x7C5B)
+        0xB4, 0x0E,             // MOV AH, 0Eh
+        0xCD, 0x10,             // INT 10h
+        0xEB, 0xF5,             // JMP SHORT -11 (0x7C50)
+        0x33, 0xC0,             // XOR AX, AX
+        0xCD, 0x16,             // INT 16h
+        0xCD, 0x19,             // INT 19h
+    ];
+    const BOOT_MSG: &[u8] =
+        b"\r\nNon-System disk or disk error\r\nReplace and press any key when ready\r\n\0";
+
+    out[BOOT_STUB_OFFSET..BOOT_STUB_OFFSET + BOOT_STUB.len()].copy_from_slice(&BOOT_STUB);
+    let msg_offset = BOOT_STUB_OFFSET + BOOT_STUB.len(); // 0x61
+    out[msg_offset..msg_offset + BOOT_MSG.len()].copy_from_slice(BOOT_MSG);
+
+    // Boot Sector Signature [0x1FE..0x1FF] (0x55, 0xAA)
+    out[510] = 0x55;
+    out[511] = 0xAA;
+}
+
 pub fn generate_pc_dos_fs(
     preset: PresetProfile,
     cyl: u8,
@@ -211,59 +315,7 @@ pub fn generate_pc_dos_fs(
     let root_end = root_start + geom.root_dir_sectors();
 
     if lba == 0 {
-        // Sector 0: DOS Boot Sector (BPB)
-        out.fill(0x00);
-        // Jump instruction: EB 3C 90 (JMP SHORT 0x3C; NOP) [0x00..0x02]
-        out[0] = 0xEB;
-        out[1] = 0x3C;
-        out[2] = 0x90;
-        // OEM Name: "MSDOS5.0" [0x03..0x0A] (8 bytes)
-        out[3..11].copy_from_slice(b"MSDOS5.0");
-        // Bytes per sector [0x0B..0x0C] (512 -> 0x00, 0x02)
-        out[11..13].copy_from_slice(&geom.bytes_per_sec.to_le_bytes());
-        // Sectors per cluster [0x0D] (2)
-        out[13] = geom.secs_per_cluster;
-        // Reserved sectors [0x0E..0x0F] (1 -> 0x01, 0x00)
-        out[14..16].copy_from_slice(&geom.reserved_secs.to_le_bytes());
-        // Number of FATs [0x10] (2)
-        out[16] = geom.num_fats;
-        // Root entries [0x11..0x12] (112 -> 0x70, 0x00)
-        out[17..19].copy_from_slice(&geom.root_entries.to_le_bytes());
-        // Total sectors 16-bit [0x13..0x14] (1440 -> 0xA0, 0x05)
-        out[19..21].copy_from_slice(&geom.total_secs.to_le_bytes());
-        // Media Descriptor [0x15] (0xF9)
-        out[21] = geom.media_desc;
-        // Sectors per FAT [0x16..0x17] (3 -> 0x03, 0x00)
-        out[22..24].copy_from_slice(&geom.secs_per_fat.to_le_bytes());
-        // Sectors per track [0x18..0x19] (9 -> 0x09, 0x00)
-        out[24..26].copy_from_slice(&geom.secs_per_track.to_le_bytes());
-        // Number of heads [0x1A..0x1B] (2 -> 0x02, 0x00)
-        out[26..28].copy_from_slice(&geom.num_heads.to_le_bytes());
-        // Hidden sectors 32-bit [0x1C..0x1F] (0 -> 0x00, 0x00, 0x00, 0x00)
-        out[28..32].copy_from_slice(&0u32.to_le_bytes());
-        // Total sectors 32-bit [0x20..0x23] (0 -> 0x00, 0x00, 0x00, 0x00)
-        out[32..36].copy_from_slice(&0u32.to_le_bytes());
-        // Physical drive number [0x24] (0x00 = Floppy A:)
-        out[36] = 0x00;
-        // Reserved / Current head [0x25] (0x00)
-        out[37] = 0x00;
-        // Extended Boot Signature [0x26] (0x29)
-        out[38] = 0x29;
-        // Volume Serial ID [0x27..0x2A] (0x12, 0x34, 0x56, 0x78)
-        out[39..43].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
-        // Volume Label [0x2B..0x35] (11 bytes)
-        out[43..54].copy_from_slice(geom.vol_label);
-        // File System Type [0x36..0x3D] (8 bytes: "FAT12   ")
-        out[54..62].copy_from_slice(b"FAT12   ");
-
-        // Standard boot code message
-        let msg = b"Non-system disk or disk error\r\nReplace and strike any key when ready\r\n";
-        let offset = 62;
-        out[offset..offset + msg.len()].copy_from_slice(msg);
-
-        // Boot Sector Signature [0x1FE..0x1FF] (0x55, 0xAA)
-        out[510] = 0x55;
-        out[511] = 0xAA;
+        build_fat12_boot_sector(preset, out);
     } else if lba >= fat1_start && lba < fat1_end {
         // FAT 1 Table
         out.fill(0x00);
