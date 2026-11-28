@@ -14,9 +14,10 @@ use std::{
 use crate::backend::FloppyHardwareBackend;
 use crate::hw::{
     build_bus_type_packet, build_erase_flux_packet, build_get_pin_packet, build_head_packet,
-    build_motor_packet, build_seek_packet, build_select_packet, build_write_flux_packet,
-    calculate_seek_timeout_ms, ACK_GUARD_TIMEOUT_MS, ACK_OKAY, ACK_WRPROT, BusType, CMD_MOTOR,
-    DEFAULT_SERIAL_TIMEOUT_MS, GW_SAMPLE_FREQ_HZ, SEEK_TRK0_TIMEOUT_MS, STEPPER_WAKEUP_DELAY_MS,
+    build_motor_packet, build_seek_packet, build_select_packet, build_set_pin_packet,
+    build_write_flux_packet, calculate_seek_timeout_ms, ACK_GUARD_TIMEOUT_MS, ACK_OKAY, ACK_WRPROT,
+    BusType, CMD_MOTOR, DEFAULT_SERIAL_TIMEOUT_MS, GW_SAMPLE_FREQ_HZ, SEEK_TRK0_TIMEOUT_MS,
+    STEPPER_WAKEUP_DELAY_MS,
 };
 
 pub fn find_greaseweazle() -> Option<String> {
@@ -251,6 +252,36 @@ pub fn query_track00(
     ) {
         Ok((0, extra)) if !extra.is_empty() => Some(extra[0] == 0),
         _ => None,
+    }
+}
+
+/// Drives a physical output pin on Greaseweazle via `CMD_SET_PIN (0x0F)`.
+pub fn gw_set_pin(
+    port: &mut Box<dyn serialport::SerialPort>,
+    pin_num: u8,
+    high: bool,
+) -> Result<(u8, Vec<u8>), Box<dyn std::error::Error>> {
+    gw_send_raw_timeout(
+        port,
+        &build_set_pin_packet(pin_num, high),
+        0,
+        Duration::from_millis(ACK_GUARD_TIMEOUT_MS),
+    )
+}
+
+/// Drives Pin 2 (`DENSEL` / `REDUCED_WRITE_CURRENT`) on IBM PC bus drives:
+/// - `is_hd = true`  -> Pin 2 HIGH (500 kbps HD write current & 360 RPM HD mode on 5.25" HD drives)
+/// - `is_hd = false` -> Pin 2 LOW  (250/300 kbps DD / reduced write current on 5.25" HD & 3.5" HD drives)
+///
+/// On Shugart bus (`BusType::Shugart`), Pin 2 is `/DISKCHANGE` (drive output / controller input),
+/// so Pin 2 is intentionally left untouched.
+pub fn gw_set_density_pin(
+    port: &mut Box<dyn serialport::SerialPort>,
+    bus_type: BusType,
+    is_hd: bool,
+) {
+    if bus_type == BusType::IbmPc {
+        let _ = gw_set_pin(port, 2, is_hd);
     }
 }
 
@@ -620,6 +651,17 @@ impl FloppyHardwareBackend for GreaseweazleBackend {
         .map_err(|e| format!("GW select_side I/O error: {}", e))?;
         if st != ACK_OKAY {
             return Err(format!("GW select_side({}) error (code {})", h, st));
+        }
+        Ok(())
+    }
+
+    fn set_density(&mut self, is_hd: bool) -> Result<(), String> {
+        if self.bus_type == BusType::IbmPc {
+            let (st, _) = gw_set_pin(&mut self.port, 2, is_hd)
+                .map_err(|e| format!("GW set_density(pin 2={}) I/O error: {}", is_hd, e))?;
+            if st != ACK_OKAY {
+                return Err(format!("GW set_density(pin 2={}) error (code {})", is_hd, st));
+            }
         }
         Ok(())
     }

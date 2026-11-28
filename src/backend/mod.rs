@@ -34,6 +34,13 @@ pub trait FloppyHardwareBackend: Send {
     /// Select active floppy head / side (0 or 1).
     fn select_side(&mut self, side: u8) -> Result<(), String>;
 
+    /// Configure hardware Pin 2 (`DENSEL` / `REDUCED_WRITE_CURRENT`) for IBM PC drives:
+    /// `is_hd = true` (High / 500 kbps) or `is_hd = false` (Low / DD 250/300 kbps).
+    #[allow(dead_code)]
+    fn set_density(&mut self, _is_hd: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Write raw magnetic flux transition intervals (in AlignTesterDiag's 72 MHz clock)
     /// to the currently selected drive/cylinder/head.
     /// Returns `Ok(true)` on success, `Ok(false)` if the diskette is hardware write-protected,

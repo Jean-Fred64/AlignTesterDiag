@@ -8,7 +8,7 @@ use crate::app::DiagnosticPass;
 use crate::audio::{evaluate_alignment_audio_event, sound_worker, AudioEvent};
 use crate::backend::gw::{
     ensure_unit_active, find_greaseweazle, gw_send, gw_send_raw, gw_send_raw_timeout,
-    gw_send_timeout, shutdown_drive,
+    gw_send_timeout, gw_set_density_pin, shutdown_drive,
 };
 pub use crate::backend::gw::{
     gw_erase_flux, gw_read_flux, gw_set_motor, gw_write_flux, perform_motor_gated_seek,
@@ -3760,6 +3760,7 @@ pub fn handle_command(
             status.step_mode = next_preset.default_step();
             status.bitrate = next_preset.target_data_rate();
             status.density = status.bitrate == 500;
+            gw_set_density_pin(port, status.bus_type, status.density);
             let max_logical = if next_preset.is_48_tpi() || status.step_mode == StepMode::Double {
                 39
             } else {
@@ -3782,6 +3783,7 @@ pub fn handle_command(
             status.step_mode = preset.default_step();
             status.bitrate = preset.target_data_rate();
             status.density = status.bitrate == 500;
+            gw_set_density_pin(port, status.bus_type, status.density);
             let max_logical = if preset.is_48_tpi() || status.step_mode == StepMode::Double {
                 39
             } else {
@@ -3884,8 +3886,9 @@ pub fn execute_format_track_single(
         thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
     }
 
-    // 3. Step Head Carriage & Select Physical Head
-    let phys_cyl = target_track * status.step_mode.multiplier();
+    // 3. Configure Pin 2 DENSEL / REDUCED_WRITE_CURRENT (IBM PC bus), Step Head Carriage & Select Head
+    gw_set_density_pin(port, status.bus_type, status.density);
+    let phys_cyl = target_track.saturating_mul(status.step_mode.multiplier()).min(83);
     let _ = gw_send_raw(port, &build_seek_packet(phys_cyl), 0);
     status.track = target_track;
     status.target_track = target_track;
@@ -4385,8 +4388,9 @@ pub fn execute_erase_track_single(
         thread::sleep(Duration::from_millis(SPIN_UP_DELAY_MS));
     }
 
-    // 3. Step Head Carriage & Select Physical Head
-    let phys_cyl = target_track * status.step_mode.multiplier();
+    // 3. Configure Pin 2 DENSEL / REDUCED_WRITE_CURRENT (IBM PC bus), Step Head Carriage & Select Head
+    gw_set_density_pin(port, status.bus_type, status.density);
+    let phys_cyl = target_track.saturating_mul(status.step_mode.multiplier()).min(83);
     let _ = gw_send_raw(port, &build_seek_packet(phys_cyl), 0);
     status.track = target_track;
     status.target_track = target_track;
@@ -5194,6 +5198,7 @@ fn handle_pauline_command(
             status.step_mode = next_preset.default_step();
             status.bitrate = next_preset.target_data_rate();
             status.density = status.bitrate == 500;
+            let _ = backend.set_density(status.density);
             let max_logical = if next_preset.is_48_tpi() || status.step_mode == StepMode::Double {
                 39
             } else {
@@ -5226,6 +5231,7 @@ fn handle_pauline_command(
             status.step_mode = preset.default_step();
             status.bitrate = preset.target_data_rate();
             status.density = status.bitrate == 500;
+            let _ = backend.set_density(status.density);
             let max_logical = if preset.is_48_tpi() || status.step_mode == StepMode::Double {
                 39
             } else {
@@ -7055,6 +7061,7 @@ pub fn hw_thread(
                         status.motor_on,
                         status.head,
                     );
+                    gw_set_density_pin(&mut port, status.bus_type, status.density);
                     status.drive_select = true;
                     status.has_disk = true;
                     status.log_msg = format!("Drive {} selected", status.drive_unit);

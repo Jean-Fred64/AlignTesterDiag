@@ -14,8 +14,17 @@ pub const GW_SAMPLE_FREQ_HZ: f64 = 72_000_000.0;
 /// Write pre-compensation timing shift: 125 nanoseconds (9 ticks @ 72 MHz, 6 ticks = 120 ns @ 50 MHz)
 pub const WRITE_PRECOMP_TICKS: u32 = 9;
 
-/// Inner track threshold for write pre-compensation (>= Cylinder 40)
+/// Inner track threshold for write pre-compensation on 80-track (96/135 TPI) profiles (>= Cylinder 40)
 pub const WRITE_PRECOMP_MIN_CYL: u8 = 40;
+
+/// Inner track threshold for write pre-compensation on 40-track (48 TPI) profiles (>= Cylinder 20)
+pub const WRITE_PRECOMP_MIN_CYL_40: u8 = 20;
+
+/// IBM PC / MS-DOS standard Gap 3 format lengths (uPD765 / INT 13h DPT)
+pub const GAP3_PC_35_HD: usize = 0x6C; // 108 bytes (1.44M, 18 sectors)
+pub const GAP3_PC_35_DD: usize = 0x54; // 84 bytes (720K, 9 sectors)
+pub const GAP3_PC_525_HD: usize = 0x54; // 84 bytes (1.2M, 15 sectors)
+pub const GAP3_PC_525_DD: usize = 0x50; // 80 bytes (360K, 9 sectors — DD & DD on HD)
 
 // ============================================================================
 // CRC16-CCITT Acceleration Table (Polynom 0x1021, Init 0xFFFF)
@@ -222,9 +231,9 @@ impl MfmTrackEncoder {
                 Self::encode_amiga_track(cyl, head, fs_mode, &mut buffer.bits, &mut last_bit);
             }
             PresetProfile::Pc35Hd => {
-                // IBM PC 1.44M HD: 18 sectors, 512B, Gap1=80, Gap2=22, Gap3=84, 500 kbps @ 300 RPM
+                // IBM PC 1.44M HD: 18 sectors, 512B, Gap1=80, Gap2=22, Gap3=0x6C (108), 500 kbps @ 300 RPM
                 // 1 rev @ 300 RPM = 200,000 MFM bit cells (200.0 ms). Target 198,500 MFM bits (198.5 ms)
-                // so Gap 4b (~482 bytes of 0x4E) leaves >= 1.5 ms safety margin before next INDEX.
+                // leaving >= 1.5 ms safety margin before next INDEX.
                 Self::encode_ibm_track(
                     preset,
                     cyl,
@@ -233,7 +242,7 @@ impl MfmTrackEncoder {
                     1,
                     80,
                     22,
-                    84,
+                    GAP3_PC_35_HD,
                     fs_mode,
                     198_500,
                     &mut buffer.bits,
@@ -241,7 +250,7 @@ impl MfmTrackEncoder {
                 );
             }
             PresetProfile::Pc35Dd => {
-                // IBM PC 720K DD: 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=54, 250 kbps @ 300 RPM
+                // IBM PC 720K DD: 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=0x54 (84), 250 kbps @ 300 RPM
                 // 1 rev @ 300 RPM = 100,000 MFM bit cells (200.0 ms). Target 99,250 MFM bits (198.5 ms).
                 Self::encode_ibm_track(
                     preset,
@@ -251,7 +260,7 @@ impl MfmTrackEncoder {
                     1,
                     32,
                     22,
-                    54,
+                    GAP3_PC_35_DD,
                     fs_mode,
                     99_250,
                     &mut buffer.bits,
@@ -259,7 +268,7 @@ impl MfmTrackEncoder {
                 );
             }
             PresetProfile::Pc525Hd => {
-                // 5.25" HD (1.2M): 15 sectors, 512B, Gap1=80, Gap2=22, Gap3=84, 500 kbps @ 360 RPM
+                // 5.25" HD (1.2M): 15 sectors, 512B, Gap1=80, Gap2=22, Gap3=0x54 (84), 500 kbps @ 360 RPM
                 // 1 rev @ 360 RPM = 166,667 MFM bit cells (166.67 ms). Target 165,000 MFM bits (165.0 ms).
                 Self::encode_ibm_track(
                     preset,
@@ -269,7 +278,7 @@ impl MfmTrackEncoder {
                     1,
                     80,
                     22,
-                    84,
+                    GAP3_PC_525_HD,
                     fs_mode,
                     165_000,
                     &mut buffer.bits,
@@ -277,7 +286,7 @@ impl MfmTrackEncoder {
                 );
             }
             PresetProfile::Pc525DdOnHd => {
-                // 5.25" DD on HD (360K @ 360 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=54, 300 kbps @ 360 RPM
+                // 5.25" DD on HD (360K @ 360 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=0x50 (80), 300 kbps @ 360 RPM
                 // 1 rev @ 360 RPM = 100,000 MFM bit cells (166.67 ms). Target 99,000 MFM bits (165.0 ms).
                 Self::encode_ibm_track(
                     preset,
@@ -287,7 +296,7 @@ impl MfmTrackEncoder {
                     1,
                     32,
                     22,
-                    54,
+                    GAP3_PC_525_DD,
                     fs_mode,
                     99_000,
                     &mut buffer.bits,
@@ -295,7 +304,7 @@ impl MfmTrackEncoder {
                 );
             }
             PresetProfile::Pc525Dd => {
-                // 5.25" DD (360K @ 300 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=54, 250 kbps @ 300 RPM
+                // 5.25" DD (360K @ 300 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=0x50 (80), 250 kbps @ 300 RPM
                 // 1 rev @ 300 RPM = 100,000 MFM bit cells (200.0 ms). Target 99,250 MFM bits (198.5 ms).
                 Self::encode_ibm_track(
                     preset,
@@ -305,7 +314,7 @@ impl MfmTrackEncoder {
                     1,
                     32,
                     22,
-                    54,
+                    GAP3_PC_525_DD,
                     fs_mode,
                     99_250,
                     &mut buffer.bits,
@@ -626,7 +635,19 @@ impl FluxSynthesizer {
         }
     }
 
-    /// Synthesizes raw MFM bits into 72 MHz flux interval ticks with write pre-compensation
+    /// Returns the write pre-compensation trigger cylinder for a given preset profile:
+    /// - 40-track (48 TPI) profiles (`Pc525Dd`, `Pc525DdOnHd`, `Cpc30Data`): `cyl >= 20`
+    /// - 80-track (96/135 TPI) profiles (`Pc35Hd`, `Pc35Dd`, `Pc525Hd`, `Amiga35Dd`, `Atari35Dd`): `cyl >= 40`
+    #[inline(always)]
+    pub fn wpc_min_cyl_for_preset(preset: PresetProfile) -> u8 {
+        if preset.is_48_tpi() {
+            WRITE_PRECOMP_MIN_CYL_40
+        } else {
+            WRITE_PRECOMP_MIN_CYL
+        }
+    }
+
+    /// Synthesizes raw MFM bits into 72 MHz flux interval ticks with write pre-compensation (default threshold cyl >= 40)
     #[allow(dead_code)]
     pub fn bits_to_flux_ticks(
         bits: &[bool],
@@ -635,10 +656,11 @@ impl FluxSynthesizer {
         out_flux: &mut Vec<u32>,
     ) {
         let tick_unit = Self::base_tick_clock(bitrate_kbps);
-        Self::bits_to_flux_ticks_with_unit(bits, tick_unit, cyl, out_flux);
+        Self::bits_to_flux_ticks_with_wpc(bits, tick_unit, cyl, WRITE_PRECOMP_MIN_CYL, out_flux);
     }
 
     /// Synthesizes raw MFM bits into 72 MHz flux interval ticks for a specific preset profile
+    /// using its native write pre-compensation threshold (cyl >= 20 for 40-track, cyl >= 40 for 80-track).
     pub fn bits_to_flux_ticks_for_preset(
         bits: &[bool],
         preset: PresetProfile,
@@ -646,14 +668,27 @@ impl FluxSynthesizer {
         out_flux: &mut Vec<u32>,
     ) {
         let tick_unit = Self::base_tick_clock_for_preset(preset);
-        Self::bits_to_flux_ticks_with_unit(bits, tick_unit, cyl, out_flux);
+        let wpc_min_cyl = Self::wpc_min_cyl_for_preset(preset);
+        Self::bits_to_flux_ticks_with_wpc(bits, tick_unit, cyl, wpc_min_cyl, out_flux);
     }
 
-    /// Internal synthesizer mapping bit cells to 72 MHz ticks
+    /// Internal synthesizer mapping bit cells to 72 MHz ticks (default WPC threshold cyl >= 40)
+    #[allow(dead_code)]
     pub fn bits_to_flux_ticks_with_unit(
         bits: &[bool],
         tick_unit: u32,
         cyl: u8,
+        out_flux: &mut Vec<u32>,
+    ) {
+        Self::bits_to_flux_ticks_with_wpc(bits, tick_unit, cyl, WRITE_PRECOMP_MIN_CYL, out_flux);
+    }
+
+    /// Internal synthesizer mapping bit cells to 72 MHz ticks with configurable WPC cylinder threshold
+    pub fn bits_to_flux_ticks_with_wpc(
+        bits: &[bool],
+        tick_unit: u32,
+        cyl: u8,
+        wpc_min_cyl: u8,
         out_flux: &mut Vec<u32>,
     ) {
         out_flux.clear();
@@ -677,11 +712,12 @@ impl FluxSynthesizer {
             out_flux.push(count * tick_unit);
         }
 
-        // 2. Apply symmetric Write Pre-compensation for inner tracks (cyl >= 40).
+        // 2. Apply symmetric Write Pre-compensation for inner tracks (cyl >= wpc_min_cyl:
+        //    >= 40 for 80-track profiles, >= 20 for 40-track 48 TPI profiles).
         // Compute per-interval signed deltas from the un-modified intervals so adjacent
         // patterns (e.g. 3T-2T-3T and 2T-3T-2T) are compensated symmetrically with zero
         // cumulative timing drift across the track.
-        if cyl >= WRITE_PRECOMP_MIN_CYL && out_flux.len() >= 2 {
+        if cyl >= wpc_min_cyl && out_flux.len() >= 2 {
             let t2_nominal = 2 * tick_unit;
             let t3_nominal = 3 * tick_unit;
             let precomp = WRITE_PRECOMP_TICKS as i32;
@@ -1089,6 +1125,93 @@ mod tests {
             );
             // Ends with 0x55 0xAA boot signature
             assert_eq!(&sector[0x1FE..=0x1FF], &[0x55, 0xAA]);
+        }
+    }
+
+    #[test]
+    fn test_wpc_threshold_40_vs_80_track_profiles() {
+        // Pattern 2T followed by 4T: 1010001
+        let bits = vec![true, false, true, false, false, false, true];
+
+        // 40-track profiles (Pc525Dd, Pc525DdOnHd): WPC triggers at cyl >= 20, NOT at cyl 19
+        for preset in [PresetProfile::Pc525Dd, PresetProfile::Pc525DdOnHd] {
+            assert_eq!(FluxSynthesizer::wpc_min_cyl_for_preset(preset), 20);
+            let tick = FluxSynthesizer::base_tick_clock_for_preset(preset);
+            let mut flux_19 = Vec::new();
+            let mut flux_20 = Vec::new();
+            FluxSynthesizer::bits_to_flux_ticks_for_preset(&bits, preset, 19, &mut flux_19);
+            FluxSynthesizer::bits_to_flux_ticks_for_preset(&bits, preset, 20, &mut flux_20);
+
+            assert_eq!(flux_19, vec![2 * tick, 4 * tick]);
+            assert_eq!(
+                flux_20,
+                vec![2 * tick - WRITE_PRECOMP_TICKS, 4 * tick + WRITE_PRECOMP_TICKS]
+            );
+            assert_eq!(
+                flux_19.iter().sum::<u32>(),
+                flux_20.iter().sum::<u32>(),
+                "WPC must preserve total track duration for {:?}",
+                preset
+            );
+        }
+
+        // 80-track profiles (Pc35Hd, Pc35Dd, Pc525Hd): WPC triggers at cyl >= 40, NOT at cyl 39
+        for preset in [PresetProfile::Pc35Hd, PresetProfile::Pc35Dd, PresetProfile::Pc525Hd] {
+            assert_eq!(FluxSynthesizer::wpc_min_cyl_for_preset(preset), 40);
+            let tick = FluxSynthesizer::base_tick_clock_for_preset(preset);
+            let mut flux_39 = Vec::new();
+            let mut flux_40 = Vec::new();
+            FluxSynthesizer::bits_to_flux_ticks_for_preset(&bits, preset, 39, &mut flux_39);
+            FluxSynthesizer::bits_to_flux_ticks_for_preset(&bits, preset, 40, &mut flux_40);
+
+            assert_eq!(flux_39, vec![2 * tick, 4 * tick]);
+            assert_eq!(
+                flux_40,
+                vec![2 * tick - WRITE_PRECOMP_TICKS, 4 * tick + WRITE_PRECOMP_TICKS]
+            );
+        }
+    }
+
+    #[test]
+    fn test_all_five_pc_profiles_durations_gw_and_pauline() {
+        use crate::backend::pauline::{decode_pauline_flux_stream, encode_pauline_write_flux_stream, PAULINE_SAMPLE_FREQ_HZ};
+
+        let cases: &[(PresetProfile, u16, f64, f64, f64)] = &[
+            (PresetProfile::Pc35Hd, 500, 200.0, 198.0, 198.6),
+            (PresetProfile::Pc35Dd, 250, 200.0, 198.0, 198.6),
+            (PresetProfile::Pc525Hd, 500, 166.67, 164.5, 165.1),
+            (PresetProfile::Pc525Dd, 250, 200.0, 198.0, 198.6),
+            (PresetProfile::Pc525DdOnHd, 300, 166.67, 164.5, 165.1),
+        ];
+
+        assert_eq!(GAP3_PC_35_HD, 0x6C);
+        assert_eq!(GAP3_PC_35_DD, 0x54);
+        assert_eq!(GAP3_PC_525_HD, 0x54);
+        assert_eq!(GAP3_PC_525_DD, 0x50);
+
+        let mut buffer = MfmTrackBuffer::new();
+        for &(preset, expected_kbps, index_ms, min_ms, max_ms) in cases {
+            assert_eq!(preset.target_data_rate(), expected_kbps);
+            FluxSynthesizer::synthesize_track_with_fs(preset, 0, 0, FsInitMode::OsReady, &mut buffer);
+
+            let gw_ticks: u64 = buffer.flux_ticks.iter().map(|&t| t as u64).sum();
+            let gw_ms = (gw_ticks as f64) / 72_000.0;
+            assert!(
+                (min_ms..=max_ms).contains(&gw_ms) && gw_ms < index_ms - 1.4,
+                "{:?} GW duration {:.3} ms out of range [{:.1}, {:.1}] (index {:.2} ms)",
+                preset, gw_ms, min_ms, max_ms, index_ms
+            );
+
+            // Verify Pauline 50 MHz scaling preserves exact track duration with zero cumulative drift
+            let raw_50m = encode_pauline_write_flux_stream(&buffer.flux_ticks);
+            let roundtrip = decode_pauline_flux_stream(&raw_50m, PAULINE_SAMPLE_FREQ_HZ);
+            let pauline_ticks_72m: u64 = roundtrip.flux.iter().map(|&t| t as u64).sum();
+            let pauline_ms = (pauline_ticks_72m as f64) / 72_000.0;
+            assert!(
+                (gw_ms - pauline_ms).abs() < 0.01,
+                "{:?} Pauline duration drift: GW={:.4} ms vs Pauline={:.4} ms",
+                preset, gw_ms, pauline_ms
+            );
         }
     }
 }

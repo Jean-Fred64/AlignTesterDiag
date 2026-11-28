@@ -1130,6 +1130,14 @@ impl FloppyHardwareBackend for PaulineBackend {
         Ok(())
     }
 
+    /// Note: On Pauline Rev_A FPGA (`floppy_ctrl_control` @ 0x8C), Pin 2 (`FLOPPY_I_PIN02`) is
+    /// wired as a capture input only (`DUMP_MUX_SEL_FLOPPY_I_PIN02 = 10`) with no output control
+    /// bit in `ctrl_control_reg`. Density/write-current selection on 5.25" HD drives (e.g. TEAC
+    /// FD-55GFR, Panasonic JU-475) must therefore be configured via the drive's jumpers/sensor.
+    fn set_density(&mut self, _is_hd: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     fn write_flux(
         &mut self,
         flux_ticks_72mhz: &[u32],

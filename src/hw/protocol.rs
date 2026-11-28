@@ -600,6 +600,13 @@ pub fn build_get_pin_packet(pin_num: u8) -> [u8; 3] {
     [CMD_GET_PIN, 0x03, pin_num]
 }
 
+/// Builds a 4-byte `CMD_SET_PIN` packet: `[0x0F, 0x04, pin_num, level]`.
+/// Used on IBM PC bus to drive Pin 2 (`DENSEL` / `REDUCED_WRITE_CURRENT`):
+/// `high = true` (1) for HD (500 kbps), `high = false` (0) for DD (250/300 kbps).
+pub fn build_set_pin_packet(pin_num: u8, high: bool) -> [u8; 4] {
+    [CMD_SET_PIN, 0x04, pin_num, if high { 0x01 } else { 0x00 }]
+}
+
 /// Inclusive track range [start..=end] for batch formatting or erasing
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrackRange {
@@ -779,6 +786,8 @@ mod tests {
         assert_eq!(build_seek_packet(40), [0x02, 0x03, 40]);
         assert_eq!(build_read_flux_packet(3), [0x07, 0x08, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00]);
         assert_eq!(build_get_pin_packet(28), [0x14, 0x03, 28]);
+        assert_eq!(build_set_pin_packet(2, true), [0x0F, 0x04, 2, 0x01]);
+        assert_eq!(build_set_pin_packet(2, false), [0x0F, 0x04, 2, 0x00]);
         assert_eq!(build_write_flux_packet(true, false), [0x08, 0x04, 0x01, 0x00]);
         assert_eq!(build_write_flux_packet(false, true), [0x08, 0x04, 0x00, 0x01]);
         assert_eq!(
