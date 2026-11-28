@@ -6,7 +6,7 @@
  *   - Pauline FPGA Rev_A register map & write-capable floppy_dumper.vhd / floppy_dma_master.vhd
  *
  * Build static ARM binary (compatible with both armel and armhf rootfs):
- *   arm-linux-gnueabihf-gcc -O2 -Wall -static main_udp.c lz4.c -o pauline_udp -lpthread
+ *   arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -static main_udp.c lz4.c -o pauline_udp -lpthread
  */
 
 #define _GNU_SOURCE
@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,7 @@
 /* Opcodes */
 #define CMD_LOCK_HW                 0x01u
 #define CMD_UNLOCK_HW               0x02u
+#define CMD_DISCONNECT              CMD_UNLOCK_HW
 #define CMD_SELECT_DRIVE            0x10u
 #define CMD_MOTOR                   0x11u
 #define CMD_RECALIBRATE             0x12u
@@ -90,8 +92,13 @@
 #define MAX_WRITE_RAW_BYTES         (2u * 1024u * 1024u)
 #define MAX_WRITE_CHUNKS            512u
 
-/* Lock inactivity timeout (seconds) */
+/* Lock inactivity timeout (seconds) in exclusive mode */
 #define LOCK_TIMEOUT_SEC            60
+
+/* Coexist mode UDP inactivity timeout before releasing FPGA & restoring /usr/sbin/pauline */
+#define COEXIST_IDLE_TIMEOUT_MS     30000ULL
+#define OFFICIAL_PAULINE_LAUNCH_CMD \
+    "/usr/sbin/pauline -home_folder:/home/pauline/Disks_Captures -server >/dev/null 2>&1 &"
 
 /* FPGA write/index hardware safety timeout (ms) */
 #define WRITE_HW_TIMEOUT_MS         1500u
@@ -227,6 +234,10 @@ static uint64_t monotonic_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
+static uint64_t monotonic_ms(void) {
+    return monotonic_us() / 1000ULL;
+}
+
 /* ============================================================================
  * Global Daemon State
  * ============================================================================ */
@@ -236,6 +247,11 @@ typedef struct {
     floppy_ip_regs_t *regs;
     volatile uint32_t *ddr_buf;
     size_t ddr_buf_size;
+
+    /* Coexist / hardware arbitration state */
+    bool coexist_mode;
+    bool hw_acquired;
+    uint64_t last_client_activity_ms;
 
     /* Lock state */
     int locked;
@@ -420,6 +436,7 @@ static int hw_init(pauline_daemon_t *ctx) {
     );
     if (ctx->regs == MAP_FAILED) {
         perror("mmap(FPGA_REG_BASE)");
+        ctx->regs = NULL;
         close(ctx->mem_fd);
         ctx->mem_fd = -1;
         return -1;
@@ -432,7 +449,10 @@ static int hw_init(pauline_daemon_t *ctx) {
     );
     if (ctx->ddr_buf == MAP_FAILED) {
         perror("mmap(DUMP_DDR3_BASE)");
+        ctx->ddr_buf = NULL;
+        ctx->ddr_buf_size = 0;
         munmap(ctx->regs, FPGA_REG_SIZE);
+        ctx->regs = NULL;
         close(ctx->mem_fd);
         ctx->mem_fd = -1;
         return -1;
@@ -480,6 +500,108 @@ static int hw_init(pauline_daemon_t *ctx) {
     hw_deselect_all(ctx);
 
     return 0;
+}
+
+/* Temporarily restore SIG_DFL for SIGCHLD around system() so waitpid() inside
+ * system() returns the real exit status (e.g. pidof returning 0 vs 1) instead
+ * of failing with ECHILD while SIGCHLD is SIG_IGN.
+ */
+static int run_shell_cmd(const char *cmd) {
+    struct sigaction sa_dfl;
+    struct sigaction sa_old;
+    memset(&sa_dfl, 0, sizeof(sa_dfl));
+    sa_dfl.sa_handler = SIG_DFL;
+    sigemptyset(&sa_dfl.sa_mask);
+    sigaction(SIGCHLD, &sa_dfl, &sa_old);
+    int rc = system(cmd);
+    sigaction(SIGCHLD, &sa_old, NULL);
+    return rc;
+}
+
+static int acquire_hardware(pauline_daemon_t *ctx) {
+    if (ctx->hw_acquired) {
+        ctx->last_client_activity_ms = monotonic_ms();
+        return 0;
+    }
+
+    uint64_t t0_ms = monotonic_ms();
+
+    if (ctx->coexist_mode) {
+        fprintf(stderr, "[pauline_udp] Coexist: acquiring FPGA, stopping /usr/sbin/pauline...\n");
+        (void)run_shell_cmd("killall pauline >/dev/null 2>&1");
+
+        int stopped = 0;
+        for (int i = 0; i < 100; i++) {
+            if (run_shell_cmd("pidof pauline >/dev/null 2>&1") != 0) {
+                stopped = 1;
+                break;
+            }
+            usleep(20000);
+        }
+
+        if (!stopped) {
+            fprintf(stderr, "[pauline_udp] Coexist: /usr/sbin/pauline still alive after 2s, sending SIGKILL.\n");
+            (void)run_shell_cmd("killall -9 pauline >/dev/null 2>&1");
+            usleep(50000);
+        }
+    }
+
+    if (hw_init(ctx) != 0) {
+        fprintf(stderr, "[pauline_udp] Error: FPGA hardware acquisition failed.\n");
+        return -1;
+    }
+
+    ctx->hw_acquired = true;
+    ctx->last_client_activity_ms = monotonic_ms();
+    ctx->last_activity_us = monotonic_us();
+
+    if (ctx->coexist_mode) {
+        fprintf(stderr, "[pauline_udp] Coexist: hardware acquired in %llu ms.\n",
+                (unsigned long long)(ctx->last_client_activity_ms - t0_ms));
+    }
+    return 0;
+}
+
+static void release_hardware(pauline_daemon_t *ctx) {
+    if (!ctx->hw_acquired) {
+        return;
+    }
+
+    if (ctx->regs && ctx->regs != MAP_FAILED) {
+        hw_panic_reset(ctx);
+    }
+
+    ctx->locked = 0;
+    ctx->cur_track = -1;
+    ctx->last_wr_valid = 0;
+    ctx->wr_total_chunks = 0;
+
+    if (ctx->ddr_buf && ctx->ddr_buf != MAP_FAILED) {
+        munmap((void *)ctx->ddr_buf, ctx->ddr_buf_size);
+    }
+    ctx->ddr_buf = NULL;
+    ctx->ddr_buf_size = 0;
+
+    if (ctx->regs && ctx->regs != MAP_FAILED) {
+        munmap(ctx->regs, FPGA_REG_SIZE);
+    }
+    ctx->regs = NULL;
+
+    if (ctx->mem_fd >= 0) {
+        close(ctx->mem_fd);
+        ctx->mem_fd = -1;
+    }
+
+    ctx->hw_acquired = false;
+
+    if (ctx->coexist_mode) {
+        if (run_shell_cmd("pidof pauline >/dev/null 2>&1") != 0) {
+            fprintf(stderr, "[pauline_udp] Coexist: hardware released, restoring /usr/sbin/pauline...\n");
+            (void)run_shell_cmd(OFFICIAL_PAULINE_LAUNCH_CMD);
+        } else {
+            fprintf(stderr, "[pauline_udp] Coexist: hardware released (/usr/sbin/pauline already running).\n");
+        }
+    }
 }
 
 /* ============================================================================
@@ -1139,25 +1261,83 @@ static int is_owner(const pauline_daemon_t *ctx, const struct sockaddr_in *peer)
     return ctx->locked && (ctx->owner_addr.sin_addr.s_addr == peer->sin_addr.s_addr);
 }
 
+static bool is_valid_opcode(uint8_t opcode) {
+    switch (opcode) {
+        case CMD_LOCK_HW:
+        case CMD_UNLOCK_HW:
+        case CMD_SELECT_DRIVE:
+        case CMD_MOTOR:
+        case CMD_RECALIBRATE:
+        case CMD_SEEK:
+        case CMD_READ_TRK00:
+        case CMD_GET_STATUS:
+        case CMD_PANIC_RESET:
+        case CMD_READ_FLUX:
+        case CMD_WRITE_FLUX:
+        case CMD_WRITE_FLUX_CHUNK:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+            "Usage: %s [--coexist | --exclusive] [-p|--port PORT] [PORT]\n"
+            "  --coexist    Passive standby; auto-arbitrate FPGA with /usr/sbin/pauline (default)\n"
+            "  --exclusive  Acquire FPGA immediately at startup without managing /usr/sbin/pauline\n"
+            "  -p, --port   UDP listen port (default: %u)\n",
+            prog, PAULINE_DEFAULT_PORT);
+}
+
 int main(int argc, char **argv) {
     int port = PAULINE_DEFAULT_PORT;
-    if (argc >= 2) {
-        int p = atoi(argv[1]);
-        if (p > 0 && p < 65536) {
-            port = p;
+    bool coexist_mode = true;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--coexist") == 0) {
+            coexist_mode = true;
+        } else if (strcmp(argv[i], "--exclusive") == 0 || strcmp(argv[i], "--no-coexist") == 0) {
+            coexist_mode = false;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--port") == 0) && (i + 1) < argc) {
+            int p = atoi(argv[++i]);
+            if (p > 0 && p < 65536) {
+                port = p;
+            }
+        } else {
+            int p = atoi(argv[i]);
+            if (p > 0 && p < 65536) {
+                port = p;
+            }
         }
     }
 
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    /* Prevent zombie processes from backgrounded child processes */
+    signal(SIGCHLD, SIG_IGN);
+
+    /* Install SIGINT/SIGTERM without SA_RESTART so recvfrom() unblocks immediately */
+    struct sigaction sa_term;
+    memset(&sa_term, 0, sizeof(sa_term));
+    sa_term.sa_handler = handle_signal;
+    sigemptyset(&sa_term.sa_mask);
+    sigaction(SIGINT, &sa_term, NULL);
+    sigaction(SIGTERM, &sa_term, NULL);
+
     crc32_init();
 
     memset(&g_ctx, 0, sizeof(g_ctx));
     g_ctx.mem_fd = -1;
+    g_ctx.coexist_mode = coexist_mode;
+    g_ctx.hw_acquired = false;
 
-    if (hw_init(&g_ctx) != 0) {
-        fprintf(stderr, "[pauline_udp] Fatal: FPGA hardware init failed.\n");
-        return 1;
+    if (!g_ctx.coexist_mode) {
+        if (acquire_hardware(&g_ctx) != 0) {
+            fprintf(stderr, "[pauline_udp] Fatal: FPGA hardware init failed.\n");
+            return 1;
+        }
     }
 
     g_ctx.wr_comp_buf = (uint8_t *)malloc(MAX_WRITE_COMP_BYTES);
@@ -1169,12 +1349,22 @@ int main(int argc, char **argv) {
 
     if (!g_ctx.wr_comp_buf || !g_ctx.wr_raw_buf || !g_ctx.rd_raw_buf || !g_ctx.rd_comp_buf) {
         fprintf(stderr, "[pauline_udp] Fatal: buffer allocation failed.\n");
+        release_hardware(&g_ctx);
+        free(g_ctx.wr_comp_buf);
+        free(g_ctx.wr_raw_buf);
+        free(g_ctx.rd_raw_buf);
+        free(g_ctx.rd_comp_buf);
         return 1;
     }
 
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
         perror("socket");
+        release_hardware(&g_ctx);
+        free(g_ctx.wr_comp_buf);
+        free(g_ctx.wr_raw_buf);
+        free(g_ctx.rd_raw_buf);
+        free(g_ctx.rd_comp_buf);
         return 1;
     }
 
@@ -1185,6 +1375,7 @@ int main(int argc, char **argv) {
     int sndbuf = 1024 * 1024;
     setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
+    /* 1000 ms receive timeout to periodically monitor client inactivity */
     struct timeval tv;
     tv.tv_sec = 1;
     tv.tv_usec = 0;
@@ -1199,11 +1390,17 @@ int main(int argc, char **argv) {
     if (bind(sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
         perror("bind");
         close(sock);
+        release_hardware(&g_ctx);
+        free(g_ctx.wr_comp_buf);
+        free(g_ctx.wr_raw_buf);
+        free(g_ctx.rd_raw_buf);
+        free(g_ctx.rd_comp_buf);
         return 1;
     }
 
-    fprintf(stderr, "[pauline_udp] Listening on UDP 0.0.0.0:%d (proto v%u)\n",
-            port, PAULINE_PROTO_VERSION);
+    fprintf(stderr, "[pauline_udp] Listening on UDP 0.0.0.0:%d (proto v%u, mode=%s)\n",
+            port, PAULINE_PROTO_VERSION,
+            g_ctx.coexist_mode ? "coexist/passive" : "exclusive");
 
     uint8_t rx_buf[2048];
     while (g_running) {
@@ -1213,7 +1410,15 @@ int main(int argc, char **argv) {
                              (struct sockaddr *)&peer, &peer_len);
 
         uint64_t now_us = monotonic_us();
-        if (g_ctx.locked && (now_us - g_ctx.last_activity_us) > ((uint64_t)LOCK_TIMEOUT_SEC * 1000000ULL)) {
+        uint64_t now_ms = now_us / 1000ULL;
+
+        /* Coexist mode: auto-release FPGA after 30s of UDP inactivity */
+        if (g_ctx.coexist_mode && g_ctx.hw_acquired &&
+            (now_ms - g_ctx.last_client_activity_ms) >= COEXIST_IDLE_TIMEOUT_MS) {
+            fprintf(stderr, "[pauline_udp] Coexist: 30s UDP inactivity, releasing hardware.\n");
+            release_hardware(&g_ctx);
+        } else if (!g_ctx.coexist_mode && g_ctx.hw_acquired && g_ctx.locked &&
+                   (now_us - g_ctx.last_activity_us) > ((uint64_t)LOCK_TIMEOUT_SEC * 1000000ULL)) {
             fprintf(stderr, "[pauline_udp] Lock timed out, resetting drive safety state.\n");
             hw_panic_reset(&g_ctx);
             g_ctx.locked = 0;
@@ -1237,6 +1442,29 @@ int main(int argc, char **argv) {
         uint8_t opcode = rx_buf[6];
         const uint8_t *payload = &rx_buf[UDP_HEADER_LEN];
         size_t payload_len = (size_t)n - UDP_HEADER_LEN;
+
+        /* In passive standby, ignore unknown opcodes and redundant disconnect packets */
+        if (!g_ctx.hw_acquired) {
+            if (!is_valid_opcode(opcode)) {
+                continue;
+            }
+            if (opcode == CMD_DISCONNECT) {
+                send_std_reply(sock, &peer, seq, opcode, STATUS_OK, 0);
+                continue;
+            }
+            if (acquire_hardware(&g_ctx) != 0) {
+                if (opcode == CMD_WRITE_FLUX) {
+                    send_write_reply(sock, &peer, seq, STATUS_ERR_HW_FAIL, 0, 0);
+                } else {
+                    send_std_reply(sock, &peer, seq, opcode, STATUS_ERR_HW_FAIL, 0);
+                }
+                continue;
+            }
+            now_us = monotonic_us();
+            now_ms = now_us / 1000ULL;
+        }
+
+        g_ctx.last_client_activity_ms = now_ms;
 
         if (opcode == CMD_LOCK_HW) {
             if (g_ctx.locked && !is_owner(&g_ctx, &peer)) {
@@ -1280,10 +1508,14 @@ int main(int argc, char **argv) {
         g_ctx.last_activity_us = now_us;
 
         switch (opcode) {
-            case CMD_UNLOCK_HW:
-                hw_panic_reset(&g_ctx);
-                g_ctx.locked = 0;
+            case CMD_DISCONNECT:
                 send_std_reply(sock, &peer, seq, opcode, STATUS_OK, 0);
+                if (g_ctx.coexist_mode) {
+                    release_hardware(&g_ctx);
+                } else {
+                    hw_panic_reset(&g_ctx);
+                    g_ctx.locked = 0;
+                }
                 break;
 
             case CMD_SELECT_DRIVE:
@@ -1378,20 +1610,15 @@ int main(int argc, char **argv) {
                 send_std_reply(sock, &peer, seq, opcode, STATUS_ERR_BAD_CMD, 0);
                 break;
         }
+
+        if (g_ctx.hw_acquired) {
+            g_ctx.last_client_activity_ms = monotonic_ms();
+        }
     }
 
     fprintf(stderr, "[pauline_udp] Shutting down cleanly.\n");
-    hw_panic_reset(&g_ctx);
+    release_hardware(&g_ctx);
     close(sock);
-    if (g_ctx.ddr_buf && g_ctx.ddr_buf != MAP_FAILED) {
-        munmap((void *)g_ctx.ddr_buf, g_ctx.ddr_buf_size);
-    }
-    if (g_ctx.regs && g_ctx.regs != MAP_FAILED) {
-        munmap(g_ctx.regs, FPGA_REG_SIZE);
-    }
-    if (g_ctx.mem_fd >= 0) {
-        close(g_ctx.mem_fd);
-    }
     free(g_ctx.wr_comp_buf);
     free(g_ctx.wr_raw_buf);
     free(g_ctx.rd_raw_buf);
