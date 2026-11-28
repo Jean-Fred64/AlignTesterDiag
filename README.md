@@ -3,11 +3,11 @@
 [![Rust](https://img.shields.io/badge/rust-2021%20edition-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![Version](https://img.shields.io/badge/version-v1.0.0-blue.svg)]()
 [![TUI](https://img.shields.io/badge/ui-Ratatui%20%2B%20Crossterm-blue.svg)](https://ratatui.rs)
-[![Hardware](https://img.shields.io/badge/hardware-Greaseweazle%20v4-green.svg)](https://github.com/keirf/greaseweazle)
+[![Hardware](https://img.shields.io/badge/hardware-Greaseweazle%20v4%20%7C%20Pauline%20FPGA-green.svg)](docs/PAULINE.md)
 [![Architecture](https://img.shields.io/badge/concurrency-100%25%20Non--Blocking-brightgreen.svg)]()
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
-**AlignTesterDiag** is a high-performance, non-blocking, modern terminal user interface (TUI) diagnostics, formatting, and calibration suite for floppy disk drives. Interfacing directly with a **Greaseweazle USB flux controller**, it bridges Dave Dunfield's classic **ImageDisk (`IMD.C`)** diagnostic methodologies with modern sub-microsecond magnetic flux DPLL decoding, native multi-system retro hardware synthesis (IBM PC, Commodore Amiga, Atari ST, Amstrad CPC), and real-time audio-visual feedback.
+**AlignTesterDiag** is a high-performance, non-blocking, modern terminal user interface (TUI) diagnostics, formatting, and calibration suite for floppy disk drives. Interfacing seamlessly with either a local **Greaseweazle USB flux controller (v4 / v4.1)** or a remote **Pauline DE10-Nano FPGA** over Ethernet UDP (`--pauline <IP>`), it bridges Dave Dunfield's classic **ImageDisk (`IMD.C`)** diagnostic methodologies with modern sub-microsecond magnetic flux DPLL decoding, native multi-system retro hardware synthesis (IBM PC, Commodore Amiga, Atari ST, Amstrad CPC), and real-time audio-visual feedback.
 
 ---
 
@@ -19,13 +19,17 @@
   - **Clean Paula Encoding (No Artificial Lead-In):** Exact Amiga track layout without artificial zero padding, generating 11 consecutive sectors with double sync words `0x44894489`, header info, 16-byte OS label, 32-bit XOR header checksum, 512-byte payload split into 128 even longwords + 128 odd longwords, 32-bit XOR data checksum, and 1 byte of MFM inter-sector gap (`0x00`).
   - **Seamless Over-Write Splice Loop (~108,000 MFM bits):** Encodes $\approx 1.08$ to $1.13$ revolutions ($\approx 216\text{ ms}$ @ 250 kbps) ensuring complete track erasure and a clean magnetic splice loop across drive RPM variations (295–305 RPM).
   - **100% Hardware Validation:** Tested and validated on physical Commodore Amiga 500 hardware running Amiga Test Kit (`........... (11/11 okay)`).
+- 🌐 **Dual Hardware Backends — Greaseweazle USB & Pauline DE10-Nano Ethernet UDP (`--pauline <IP>`):**
+  - **Unified Hardware Abstraction (`FloppyHardwareBackend`):** Seamless switching between local Greaseweazle v4/v4.1 USB (`src/backend/gw.rs`) and remote Pauline DE10-Nano FPGA (`src/backend/pauline.rs`) across Windows, Linux, and macOS.
+  - **50 MHz LZ4 Flux Streaming & Direct DDR3 Writing:** Zero-drift 64-bit cumulative `50 MHz ↔ 72 MHz` clock conversion, CRC-32 IEEE chunked UDP transport (port `9000`, magic `0x504C4E01`), profile-adaptive step delays (`3 ms` / `6 ms` / `12 ms`), and full support for low-level formatting and DC erase.
+  - **Automatic `--coexist` FPGA Arbitration:** Runs on a single DE10-Nano alongside the official `/usr/sbin/pauline` web daemon — passive standby at boot, near-instant FPGA acquisition on valid UDP traffic, and automatic restoration of `/usr/sbin/pauline` on exit (<kbd>Q</kbd>) or after 30s of UDP inactivity. See **[Pauline 3-Layer Integration Guide (`docs/PAULINE.md`)](docs/PAULINE.md)**.
 - 💾 **High-Precision Low-Level Format Engine & MFM Synthesizer (`CMD_WRITE_FLUX`):**
   - **Ultra-Fast Formatter Pipeline (~35s Fast / ~70s Full Verify):** Direct flux emission with optional 1-revolution instant DPLL read-after-write verification per track (toggled with <kbd>V</kbd> in format modal).
   - **24H Precision Progress Statistics:** Real-time timestamped tracking during multi-track operations:
     - *In Progress:* `Start: HH:MM:SS | Now: HH:MM:SS | Est. End: HH:MM:SS`
     - *Completed:* `Completed Successfully | Total Duration: HH:MM:SS`
   - **OS-Ready Filesystem Initialization Mode (<kbd>S</kbd>):** Instant injection of valid boot sectors, file allocation structures, and root directories tailored to the active profile:
-    - **PC DOS FAT12:** Valid BPB standard (OEM `MSDOS5.0`), FAT1 & FAT2 tables with Media Descriptors (`0xF0` for 1.44M HD, `0xF9` for 720K DD / 1.2M 5.25" HD, `0xFD` for 360K DD), clean root directory, and `0x55AA` boot signature.
+    - **PC DOS FAT12:** Valid MS-DOS 5.0/6.22 BPB standard (OEM `MSDOS5.0`), authentic 16-bit x86 real-mode non-system boot stub (`0x3E`), FAT1 & FAT2 tables with Media Descriptors (`0xF0` for 1.44M HD, `0xF9` for 720K DD / 1.2M 5.25" HD, `0xFD` for 360K DD), clean root directory, and `0x55AA` boot signature (validated with `NDD` & `CHKDSK`).
     - **Atari ST TOS:** Standard BPB with valid 16-bit word boot sector checksum (`sum == 0x1234`).
     - **Commodore Amiga OFS (`DOS\0`):** Valid Bootblock (Blocks 0 & 1, 32-bit circular carry checksum), RootBlock (Block 880, hash table & checksum), and BitmapBlock (Block 881, allocation map & checksum).
     - **Amstrad CPC AMSDOS:** CP/M standard directory catalog initialized (Track 0, sectors `0xC1..0xC4` filled with `0xE5`).
@@ -35,8 +39,8 @@
   - **Integrated Modal Navigation & Preset Cycling:** Live track stepping (<kbd>+</kbd>/<kbd>-</kbd>, <kbd>[</kbd>/<kbd>]</kbd>, <kbd>←</kbd>/<kbd>→</kbd>, or Mouse Wheel `ScrollUp`/`ScrollDown`), head cycle (<kbd>H</kbd>), preset cycle (<kbd>P</kbd>) with automatic geometry clamping, and total cylinder count adjustment (<kbd>PgUp</kbd>/<kbd>PgDn</kbd> or <kbd>↑</kbd>/<kbd>↓</kbd>).
   - **Interactive Range Editor (`RangeEditModal`):** Dual-bound modal editor with exclusive <kbd>Tab</kbd> field switching (`Start` / `End`), numeric typing (<kbd>0</kbd>–<kbd>9</kbd>), incremental adjustment (<kbd>+</kbd>/<kbd>-</kbd>, <kbd>↑</kbd>/<kbd>↓</kbd>, Mouse Wheel), head toggle (<kbd>H</kbd>), and strict validation (`start <= end < max_tracks`).
   - **Explicit Confirmation Safety Lock (`[y/N]`):** All destructive operations require explicit user confirmation (<kbd>Y</kbd> to confirm, <kbd>N</kbd> / <kbd>Enter</kbd> / <kbd>Esc</kbd> to cancel, with `N` as default).
-  - **72 MHz Pulse Timing:** Translates synthesized MFM bitstreams into cycle-accurate 72 MHz interval ticks ($2T, 3T, 4T$).
-  - **Write Pre-Compensation:** Applies $\pm 125\text{ ns}$ ($\approx 9$ ticks @ 72 MHz) timing shifts on inner tracks ($> 40$) to counteract magnetic peak shift.
+  - **72 MHz Pulse Timing & Calibrated `Gap 4b`:** Translates synthesized MFM bitstreams into cycle-accurate 72 MHz interval ticks ($2T, 3T, 4T$) with `0x4E` `Gap 4b` padding calibrated to `198.5 ms` @ 300 RPM / `165.0 ms` @ 360 RPM ($\ge 1.5\text{ ms}$ safety margin before next INDEX).
+  - **Symmetric Write Pre-Compensation (`WPC`):** Applies zero-drift symmetric $\pm 125\text{ ns}$ (`9 ticks @ 72 MHz` / `6 ticks = 120 ns @ 50 MHz`) timing shifts on inner tracks ($\ge 40$) to counteract magnetic peak shift.
   - **Read-After-Write Verification:** Automatically reads back each formatted track, verifies 100% expected sector presence, 0 CRC errors, and $Q \ge 85\%$ quality with up to 2 automatic retries.
   - **Dynamic Track Override:** Interactive track adjustment supporting standard 40/80 tracks up to 42/84 tracks with physical cylinder tracking.
   - **Write-Protect Guard:** Hardware Pin 28 (`WPROT`) validation before any carriage movement or flux emission.
@@ -89,6 +93,9 @@
 
 # Or launch directly in Shugart bus mode for native Amiga / Atari / Commodore drives:
 .\aligntester-diag.exe COM3 --shugart --drive 0
+
+# Or connect remotely to a Pauline DE10-Nano FPGA over Ethernet UDP (default port 9000):
+.\aligntester-diag.exe --pauline 192.168.1.28 --drive 0
 ```
 
 ### Option B: Build from Source (Developers & Linux / macOS)
@@ -121,6 +128,9 @@ cargo run --release -- /dev/ttyACM0 --drive 1
 
 # Native Amiga / Shugart Drive (DS0..DS3)
 cargo run --release -- --shugart --drive 0
+
+# Remote Pauline DE10-Nano over Ethernet UDP (Windows / Linux / macOS)
+cargo run --release -- --pauline 192.168.1.28 --drive 0
 ```
 
 ---
@@ -210,6 +220,7 @@ OPTIONS:
       --step=<single|double> Alternative key-value syntax for step mode selection
       --double-step          Shorthand flag for Double Step 2:1 mode (48 TPI media)
       --port <PORT>          Serial port connected to Greaseweazle
+      --pauline <IP[:PORT]>  Connect to Pauline DE10-Nano over Ethernet UDP (default port: 9000)
   -h, --help                 Print help information
   -v, -V, --version          Print version information
 ```
@@ -218,9 +229,11 @@ OPTIONS:
 
 ## 📖 Comprehensive Technical Documentation
 
-For an exhaustive technical breakdown of the DPLL flux recovery engine, Greaseweazle low-level protocol opcodes, electromechanical timing constants, acoustic modulation equations, and multi-system retro formats, please refer to:
+For an exhaustive technical breakdown of the DPLL flux recovery engine, Greaseweazle low-level protocol opcodes, electromechanical timing constants, acoustic modulation equations, multi-system retro formats, and the 3-layer Pauline DE10-Nano Ethernet UDP integration, please refer to:
 
-👉 **[Complete Technical Documentation (`documentation.md`)](documentation.md)**
+- 👉 **[Complete Technical Documentation (`documentation.md`)](documentation.md)**
+- 👉 **[Pauline DE10-Nano ↔ AlignTesterDiag Architecture & `--coexist` Guide (`docs/PAULINE.md`)](docs/PAULINE.md)**
+- 👉 **[Pauline ARM UDP Daemon Build & SysVinit Deployment (`Pauline_UDP_Standalone/README.md`)](Pauline_UDP_Standalone/README.md)**
 
 ---
 
@@ -228,22 +241,32 @@ For an exhaustive technical breakdown of the DPLL flux recovery engine, Greasewe
 
 ```text
 AlignTesterDiag/
-├── Cargo.toml                 # Manifest & dependencies (ratatui, crossterm, serialport, crossbeam-channel)
+├── Cargo.toml                 # Manifest & dependencies (ratatui, crossterm, serialport, crossbeam-channel, lz4_flex)
 ├── Cargo.lock                 # Deterministic dependency lockfile
 ├── LICENSE                    # GNU General Public License v3.0 (GPL-3.0)
 ├── README.md                  # Quick start guide, keybindings reference & showcase
 ├── README.txt                 # Plain-text distribution notes & cheat sheet
 ├── documentation.md           # Complete unified technical specification & manual
+├── docs/
+│   └── PAULINE.md             # 3-layer Pauline FPGA / ARM UDP / Rust guide & --coexist arbitration
+├── Pauline_UDP_Standalone/
+│   ├── main_udp.c             # Standalone ARM UDP daemon (50 MHz LZ4 flux bridge, DDR3 write, --coexist)
+│   ├── lz4.c / lz4.h          # Embedded LZ4 block compression library
+│   └── README.md              # Static ARM cross-compilation & DE10-Nano SysVinit deployment notes
 ├── Medias/                    # Showcase screenshots and visual assets
 └── src/
-    ├── main.rs                # Application entrypoint, CLI argument parser, main event loop
+    ├── main.rs                # Application entrypoint, CLI argument parser (--pauline / --port), main event loop
     ├── app.rs                 # State management, Action dispatcher, Dual-head metrics consolidation
     ├── audio.rs               # Real-time sound worker thread, dynamic pitch calculation, platform beeps
     ├── ui.rs                  # TUI components, styled ribbon spans, centering gauges, track ruler
+    ├── backend/
+    │   ├── mod.rs             # FloppyHardwareBackend trait abstraction (Greaseweazle USB & Pauline UDP)
+    │   ├── gw.rs              # Greaseweazle v4 / v4.1 USB backend implementation
+    │   └── pauline.rs         # Pauline DE10-Nano UDP backend (50↔72 MHz scaling, LZ4, CRC-32, WPC/format)
     └── hw/
-        ├── mod.rs             # Greaseweazle USB communication, DPLL, MFM decoding, hardware timings
-        ├── format.rs          # Low-level MFM track synthesis, CRC-16 table, pulse timing & format engine
-        ├── fs.rs              # OS-Ready filesystem payload synthesizer (DOS FAT12, Atari TOS, Amiga OFS, CP/M)
+        ├── mod.rs             # Hardware worker loop, DPLL, MFM decoding, Read-After-Write verification
+        ├── format.rs          # Low-level MFM track synthesis, Gap 4b padding, symmetric WPC & pulse timing
+        ├── fs.rs              # OS-Ready filesystem payload synthesizer (MS-DOS FAT12 + x86 stub, TOS, OFS, CP/M)
         └── protocol.rs        # Greaseweazle binary protocol opcodes, ACK codes, packet builders
 ```
 
