@@ -503,6 +503,22 @@ impl PresetProfile {
         TrackRange::new(0, self.default_track_count().saturating_sub(1))
     }
 
+    /// Default head selection for Format/Erase modals:
+    /// - `HeadSelection::Head0` for single-sided 3" profiles (Amstrad/Spectrum)
+    /// - `HeadSelection::Both` for all 3.5" and 5.25" profiles
+    pub fn default_head_selection(&self) -> HeadSelection {
+        match self {
+            PresetProfile::Cpc30Data => HeadSelection::Head0,
+            PresetProfile::Pc35Hd
+            | PresetProfile::Pc35Dd
+            | PresetProfile::Pc525Hd
+            | PresetProfile::Pc525DdOnHd
+            | PresetProfile::Pc525Dd
+            | PresetProfile::Amiga35Dd
+            | PresetProfile::Atari35Dd => HeadSelection::Both,
+        }
+    }
+
     /// Case-insensitive parser supporting aliases for CLI and commands
     pub fn from_str_loose(s: &str) -> Option<Self> {
         let clean = s.trim().to_lowercase().replace(['-', '_', '.', ' ', '"', '\''], "");
@@ -679,6 +695,17 @@ impl FormatStep {
     }
 }
 
+/// Compact technical log entry for a track that required at least one retry during formatting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryEvent {
+    pub cyl: u8,
+    pub head: u8,
+    /// Short reason for the initial verification failure: `"Blank 0/N"`, `"Missing X/N"`, `"CRC"`, or `"CHRN"`.
+    pub reason: String,
+    /// Recovery outcome: `Some(2)` = `R1 OK` (in-place), `Some(3)` = `R2 TRK00 OK`, `None` = `FAIL`.
+    pub recovered_attempt: Option<u8>,
+}
+
 /// Real-time progress metrics for low-level formatting
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormatProgress {
@@ -691,6 +718,9 @@ pub struct FormatProgress {
     pub total_passes: u16,
     pub verification_ok: bool,
     pub retry_count: u8,
+    pub total_retries: u16,
+    pub failed_tracks: Vec<(u8, u8)>,
+    pub retry_events: Vec<RetryEvent>,
     pub quality_pct: u8,
     pub crc_errors: u8,
     pub verified_sectors: u8,
@@ -713,6 +743,9 @@ impl Default for FormatProgress {
             total_passes: 160,
             verification_ok: false,
             retry_count: 0,
+            total_retries: 0,
+            failed_tracks: Vec::new(),
+            retry_events: Vec::new(),
             quality_pct: 100,
             crc_errors: 0,
             verified_sectors: 0,
@@ -1000,5 +1033,20 @@ mod tests {
         assert_eq!(both.cycle_next(), HeadSelection::Head0);
         assert_eq!(h0.cycle_next(), HeadSelection::Head1);
         assert_eq!(h1.cycle_next(), HeadSelection::Both);
+    }
+
+    #[test]
+    fn test_preset_profile_default_head_selection() {
+        // All 3.5" and 5.25" profiles default to Both (0+1)
+        assert_eq!(PresetProfile::Pc35Hd.default_head_selection(), HeadSelection::Both);
+        assert_eq!(PresetProfile::Pc35Dd.default_head_selection(), HeadSelection::Both);
+        assert_eq!(PresetProfile::Pc525Hd.default_head_selection(), HeadSelection::Both);
+        assert_eq!(PresetProfile::Pc525DdOnHd.default_head_selection(), HeadSelection::Both);
+        assert_eq!(PresetProfile::Pc525Dd.default_head_selection(), HeadSelection::Both);
+        assert_eq!(PresetProfile::Amiga35Dd.default_head_selection(), HeadSelection::Both);
+        assert_eq!(PresetProfile::Atari35Dd.default_head_selection(), HeadSelection::Both);
+
+        // Only 3" (Amstrad/Spectrum) defaults to Head 0
+        assert_eq!(PresetProfile::Cpc30Data.default_head_selection(), HeadSelection::Head0);
     }
 }

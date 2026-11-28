@@ -7,6 +7,27 @@
 use crate::hw::fs::{generate_sector_payload, FsInitMode};
 use crate::hw::protocol::PresetProfile;
 
+impl PresetProfile {
+    /// Returns the exact ordered list of expected logical sector IDs (`R`) for this profile:
+    /// - `Pc35Dd`, `Pc525Dd`, `Pc525DdOnHd`, `Atari35Dd`: `1..=9`
+    /// - `Pc35Hd`: `1..=18`
+    /// - `Pc525Hd`: `1..=15`
+    /// - `Amiga35Dd`: `0..=10` (11 AmigaDOS sectors)
+    /// - `Cpc30Data`: `0xC1..=0xC9`
+    pub fn expected_sector_ids(&self) -> Vec<u8> {
+        match self {
+            PresetProfile::Pc35Dd
+            | PresetProfile::Pc525Dd
+            | PresetProfile::Pc525DdOnHd
+            | PresetProfile::Atari35Dd => (1..=9).collect(),
+            PresetProfile::Pc35Hd => (1..=18).collect(),
+            PresetProfile::Pc525Hd => (1..=15).collect(),
+            PresetProfile::Amiga35Dd => (0..=10).collect(),
+            PresetProfile::Cpc30Data => (0xC1..=0xC9).collect(),
+        }
+    }
+}
+
 /// Greaseweazle master sample clock frequency (72 MHz)
 #[allow(dead_code)]
 pub const GW_SAMPLE_FREQ_HZ: f64 = 72_000_000.0;
@@ -19,6 +40,12 @@ pub const WRITE_PRECOMP_MIN_CYL: u8 = 40;
 
 /// Inner track threshold for write pre-compensation on 40-track (48 TPI) profiles (>= Cylinder 20)
 pub const WRITE_PRECOMP_MIN_CYL_40: u8 = 20;
+
+/// IBM PC / MS-DOS standard post-index Gap 1 (0x4E preamble before Sector 1 sync)
+/// MS-DOS 6.22 formats 720K/360K DD disks with ~160 bytes of 0x4E (+ 12 bytes 0x00 sync = 172 bytes,
+/// ~5504 µs @ 250 kbps / ~4587 µs @ 300 kbps), giving real PC FDC PLLs (e.g. Sony MPF920)
+/// sufficient lock time after the INDEX pulse.
+pub const GAP1_PC_DD: usize = 160;
 
 /// IBM PC / MS-DOS standard Gap 3 format lengths (uPD765 / INT 13h DPT)
 pub const GAP3_PC_35_HD: usize = 0x6C; // 108 bytes (1.44M, 18 sectors)
@@ -250,7 +277,8 @@ impl MfmTrackEncoder {
                 );
             }
             PresetProfile::Pc35Dd => {
-                // IBM PC 720K DD: 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=0x54 (84), 250 kbps @ 300 RPM
+                // IBM PC 720K DD: 9 sectors, 512B, Gap1=160 (~5120 µs 0x4E + 12B 0x00 -> ~5504 µs Gap0),
+                // Gap2=22, Gap3=0x54 (84), 250 kbps @ 300 RPM.
                 // 1 rev @ 300 RPM = 100,000 MFM bit cells (200.0 ms). Target 99,250 MFM bits (198.5 ms).
                 Self::encode_ibm_track(
                     preset,
@@ -258,7 +286,7 @@ impl MfmTrackEncoder {
                     head,
                     9,
                     1,
-                    32,
+                    GAP1_PC_DD,
                     22,
                     GAP3_PC_35_DD,
                     fs_mode,
@@ -286,7 +314,8 @@ impl MfmTrackEncoder {
                 );
             }
             PresetProfile::Pc525DdOnHd => {
-                // 5.25" DD on HD (360K @ 360 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=0x50 (80), 300 kbps @ 360 RPM
+                // 5.25" DD on HD (360K @ 360 RPM): 9 sectors, 512B, Gap1=160 (~4587 µs Gap0),
+                // Gap2=22, Gap3=0x50 (80), 300 kbps @ 360 RPM.
                 // 1 rev @ 360 RPM = 100,000 MFM bit cells (166.67 ms). Target 99,000 MFM bits (165.0 ms).
                 Self::encode_ibm_track(
                     preset,
@@ -294,7 +323,7 @@ impl MfmTrackEncoder {
                     head,
                     9,
                     1,
-                    32,
+                    GAP1_PC_DD,
                     22,
                     GAP3_PC_525_DD,
                     fs_mode,
@@ -304,7 +333,8 @@ impl MfmTrackEncoder {
                 );
             }
             PresetProfile::Pc525Dd => {
-                // 5.25" DD (360K @ 300 RPM): 9 sectors, 512B, Gap1=32, Gap2=22, Gap3=0x50 (80), 250 kbps @ 300 RPM
+                // 5.25" DD (360K @ 300 RPM): 9 sectors, 512B, Gap1=160 (~5504 µs Gap0),
+                // Gap2=22, Gap3=0x50 (80), 250 kbps @ 300 RPM.
                 // 1 rev @ 300 RPM = 100,000 MFM bit cells (200.0 ms). Target 99,250 MFM bits (198.5 ms).
                 Self::encode_ibm_track(
                     preset,
@@ -312,7 +342,7 @@ impl MfmTrackEncoder {
                     head,
                     9,
                     1,
-                    32,
+                    GAP1_PC_DD,
                     22,
                     GAP3_PC_525_DD,
                     fs_mode,
@@ -1213,5 +1243,75 @@ mod tests {
                 preset, gw_ms, pauline_ms
             );
         }
+    }
+
+    #[test]
+    fn test_pc_35_dd_gap0_timing_msdos622_compatibility() {
+        use crate::backend::pauline::{
+            decode_pauline_flux_stream, encode_pauline_write_flux_stream, PAULINE_SAMPLE_FREQ_HZ,
+        };
+        use crate::hw::{get_valid_gap0, pll_flux_to_mfm_bits};
+
+        const SYNC_48: [bool; 48] = [
+            false, true, false, false, false, true, false, false, true, false, false, false, true,
+            false, false, true, false, true, false, false, false, true, false, false, true, false,
+            false, false, true, false, false, true, false, true, false, false, false, true, false,
+            false, true, false, false, false, true, false, false, true,
+        ];
+
+        let mut buffer = MfmTrackBuffer::new();
+        FluxSynthesizer::synthesize_track_with_fs(
+            PresetProfile::Pc35Dd,
+            0,
+            0,
+            FsInitMode::OsReady,
+            &mut buffer,
+        );
+
+        let clock = FluxSynthesizer::base_tick_clock_for_preset(PresetProfile::Pc35Dd) as f64;
+        assert_eq!(clock, 144.0);
+
+        // 1. Measure Gap0 on raw Greaseweazle 72 MHz synthesized flux via SoftwarePll
+        let gw_bits = pll_flux_to_mfm_bits(&buffer.flux_ticks, clock);
+        let first_idam_bit = gw_bits
+            .windows(48)
+            .position(|w| w == SYNC_48)
+            .expect("Must detect 3x 0xA1* IDAM sync in Pc35Dd track");
+        let raw_gap0_us = (first_idam_bit as f64 * clock / 72.0).round() as u32;
+        let valid_gap0 = get_valid_gap0(250, raw_gap0_us)
+            .expect("Pc35Dd Gap0 must pass get_valid_gap0(250, ...)");
+
+        assert!(
+            (4500..=5800).contains(&valid_gap0),
+            "Pc35Dd GW Gap0 must be within [4500, 5800] µs for MS-DOS 6.22 compatibility, got {} µs",
+            valid_gap0
+        );
+
+        // 2. Measure Gap0 after Pauline 50 MHz write-stream roundtrip
+        let raw_50m = encode_pauline_write_flux_stream(&buffer.flux_ticks);
+        let roundtrip = decode_pauline_flux_stream(&raw_50m, PAULINE_SAMPLE_FREQ_HZ);
+        let pauline_bits = pll_flux_to_mfm_bits(&roundtrip.flux, clock);
+        let pauline_idam_bit = pauline_bits
+            .windows(48)
+            .position(|w| w == SYNC_48)
+            .expect("Must detect 3x 0xA1* IDAM sync in Pauline Pc35Dd track");
+        let pauline_gap0_us = (pauline_idam_bit as f64 * clock / 72.0).round() as u32;
+        assert!(
+            (4500..=5800).contains(&pauline_gap0_us),
+            "Pc35Dd Pauline Gap0 must be within [4500, 5800] µs, got {} µs",
+            pauline_gap0_us
+        );
+    }
+
+    #[test]
+    fn test_preset_profile_expected_sector_ids_all_profiles() {
+        assert_eq!(PresetProfile::Pc35Dd.expected_sector_ids(), (1..=9).collect::<Vec<u8>>());
+        assert_eq!(PresetProfile::Pc525Dd.expected_sector_ids(), (1..=9).collect::<Vec<u8>>());
+        assert_eq!(PresetProfile::Pc525DdOnHd.expected_sector_ids(), (1..=9).collect::<Vec<u8>>());
+        assert_eq!(PresetProfile::Atari35Dd.expected_sector_ids(), (1..=9).collect::<Vec<u8>>());
+        assert_eq!(PresetProfile::Pc35Hd.expected_sector_ids(), (1..=18).collect::<Vec<u8>>());
+        assert_eq!(PresetProfile::Pc525Hd.expected_sector_ids(), (1..=15).collect::<Vec<u8>>());
+        assert_eq!(PresetProfile::Amiga35Dd.expected_sector_ids(), (0..=10).collect::<Vec<u8>>());
+        assert_eq!(PresetProfile::Cpc30Data.expected_sector_ids(), (0xC1..=0xC9).collect::<Vec<u8>>());
     }
 }

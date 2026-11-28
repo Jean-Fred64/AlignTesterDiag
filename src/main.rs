@@ -1230,19 +1230,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                                             head_sel,
                                             verify,
                                             fs_mode,
-                                            ..
+                                            preset,
                                         } => {
+                                            app.apply_preset(preset);
                                             app.handle_action(Action::FormatTrack {
                                                 track,
                                                 head_sel,
                                                 verify,
                                                 fs_mode,
                                             });
+                                            let _ = tx_cmd.send(HwCmd::SetBusType(app.bus_type));
+                                            let _ = tx_cmd.send(HwCmd::SelectUnit(app.drive_unit));
                                             let _ = tx_cmd.send(HwCmd::FormatTrack {
                                                 track,
                                                 head_sel,
                                                 verify,
                                                 fs_mode,
+                                                preset,
                                             });
                                         }
                                         PendingConfirmation::FormatDisk {
@@ -1250,26 +1254,30 @@ fn main() -> Result<(), Box<dyn Error>> {
                                             head_sel,
                                             verify,
                                             fs_mode,
-                                            ..
+                                            preset,
                                         }
                                         | PendingConfirmation::FormatRange {
                                             range,
                                             head_sel,
                                             verify,
                                             fs_mode,
-                                            ..
+                                            preset,
                                         } => {
+                                            app.apply_preset(preset);
                                             app.handle_action(Action::FormatDisk {
                                                 range,
                                                 head_sel,
                                                 verify,
                                                 fs_mode,
                                             });
+                                            let _ = tx_cmd.send(HwCmd::SetBusType(app.bus_type));
+                                            let _ = tx_cmd.send(HwCmd::SelectUnit(app.drive_unit));
                                             let _ = tx_cmd.send(HwCmd::FormatDisk {
                                                 range,
                                                 head_sel,
                                                 verify,
                                                 fs_mode,
+                                                preset,
                                             });
                                         }
                                         _ => {}
@@ -1327,7 +1335,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                             }
                             KeyCode::Char('p') | KeyCode::Char('P') => {
                                 app.handle_action(Action::CyclePreset);
-                                let _ = tx_cmd.send(HwCmd::CyclePreset);
+                                let _ = tx_cmd.send(HwCmd::SetPreset(app.preset));
+                                let _ = tx_cmd.send(HwCmd::SetHeadSelection(app.head_selection));
                             }
                             KeyCode::Char('t') | KeyCode::Char('T') => {
                                 let track = app.status.track;
@@ -1438,7 +1447,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                             }
                             KeyCode::Char('p') | KeyCode::Char('P') => {
                                 app.handle_action(Action::CyclePreset);
-                                let _ = tx_cmd.send(HwCmd::CyclePreset);
+                                let _ = tx_cmd.send(HwCmd::SetPreset(app.preset));
+                                let _ = tx_cmd.send(HwCmd::SetHeadSelection(app.head_selection));
                             }
                             KeyCode::Char('t') | KeyCode::Char('T') => {
                                 let track = app.status.track;
@@ -1483,6 +1493,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     } else {
                                         app.handle_action(Action::OpenEraseModal);
                                     }
+                                    let _ = tx_cmd.send(HwCmd::SetHeadSelection(app.head_selection));
                                     continue;
                                 }
                                 KeyCode::Char('q') | KeyCode::Char('Q') => {
@@ -1576,9 +1587,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
                         KeyCode::Char('e') | KeyCode::Char('E') => {
                             app.handle_action(Action::OpenEraseModal);
+                            let _ = tx_cmd.send(HwCmd::SetHeadSelection(app.head_selection));
                         }
                         KeyCode::Char('f') | KeyCode::Char('F') => {
                             app.handle_action(Action::OpenFormatModal);
+                            let _ = tx_cmd.send(HwCmd::SetHeadSelection(app.head_selection));
                         }
                         KeyCode::Char('v') | KeyCode::Char('V') => {
                             let _ = tx_cmd.send(HwCmd::ToggleVerbose);
@@ -1588,7 +1601,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
                         KeyCode::Char('p') | KeyCode::Char('P') => {
                             app.handle_action(Action::CyclePreset);
-                            let _ = tx_cmd.send(HwCmd::CyclePreset);
+                            let _ = tx_cmd.send(HwCmd::SetPreset(app.preset));
                         }
                         KeyCode::Char('t') | KeyCode::Char('T') => {
                             app.handle_action(Action::ToggleBusType);
@@ -3281,12 +3294,12 @@ mod tests {
     fn test_app_format_modal_actions() {
         let mut app = App::new();
         assert!(!app.show_format_modal);
-        assert_eq!(app.format_fs_mode, FsInitMode::Blank);
+        assert_eq!(app.format_fs_mode, FsInitMode::OsReady);
 
         app.handle_action(Action::ToggleFormatFsMode);
-        assert_eq!(app.format_fs_mode, FsInitMode::OsReady);
-        app.handle_action(Action::ToggleFormatFsMode);
         assert_eq!(app.format_fs_mode, FsInitMode::Blank);
+        app.handle_action(Action::ToggleFormatFsMode);
+        assert_eq!(app.format_fs_mode, FsInitMode::OsReady);
 
         app.handle_action(Action::OpenFormatModal);
         assert!(app.show_format_modal);
@@ -3739,7 +3752,10 @@ mod tests {
             fs_mode: app.format_fs_mode,
             preset: app.preset,
         };
-        assert_eq!(conf.prompt_string(), "Confirm Format Range 10..20 (Dual-Head)? [y/N]");
+        assert_eq!(
+            conf.prompt_string(),
+            "Confirm Format Range 10..20 (Dual-Head, OS-Ready: DOS FAT12)? [y/N]"
+        );
     }
 
     #[test]
@@ -4156,6 +4172,9 @@ mod tests {
                     total_passes: 160,
                     verification_ok: false,
                     retry_count: 0,
+                    total_retries: 0,
+                    failed_tracks: Vec::new(),
+                    retry_events: Vec::new(),
                     quality_pct: 100,
                     crc_errors: 0,
                     verified_sectors: 0,
@@ -4190,6 +4209,343 @@ mod tests {
                 .collect();
             assert!(text_completed.contains("Timing Stats   : Completed Successfully | Total Duration: 01:23:45"));
         }
+    }
+
+    #[test]
+    fn test_modal_format_and_erase_confirm_transmits_explicit_head() {
+            let (tx_cmd, rx_cmd) = unbounded::<HwCmd>();
+            let mut app = App::with_full_preset_config(
+                0,
+                BusType::IbmPc,
+                StepMode::Single,
+                PresetProfile::Pc35Hd,
+            );
+            app.status.track = 12;
+
+            // Open Format modal (defaults to Both), press H twice -> Head1
+            app.handle_action(Action::OpenFormatModal);
+            assert_eq!(app.head_selection, HeadSelection::Both);
+            app.toggle_head(); // Head0
+            app.toggle_head(); // Head1
+            assert_eq!(app.head_selection, HeadSelection::Head1);
+
+            // Simulate T -> Y (FormatTrack with Head1)
+            let confirm_ft = PendingConfirmation::FormatTrack {
+                track: app.status.track,
+                head_sel: app.head_selection,
+                verify: app.format_verify,
+                fs_mode: app.format_fs_mode,
+                preset: app.preset,
+            };
+            if let PendingConfirmation::FormatTrack {
+                track,
+                head_sel,
+                verify,
+                fs_mode,
+                preset,
+            } = confirm_ft
+            {
+                app.show_format_modal = false;
+                app.apply_preset(preset);
+                app.handle_action(Action::FormatTrack {
+                    track,
+                    head_sel,
+                    verify,
+                    fs_mode,
+                });
+                let _ = tx_cmd.send(HwCmd::FormatTrack {
+                    track,
+                    head_sel,
+                    verify,
+                    fs_mode,
+                    preset,
+                });
+            }
+            assert_eq!(app.head_selection, HeadSelection::Head1);
+            assert_eq!(
+                rx_cmd.try_recv().unwrap(),
+                HwCmd::FormatTrack {
+                    track: 12,
+                    head_sel: HeadSelection::Head1,
+                    verify: true,
+                    fs_mode: FsInitMode::OsReady,
+                    preset: PresetProfile::Pc35Hd,
+                }
+            );
+
+            // Open Erase modal on 3" CPC (defaults to Head0), press H twice -> Both
+            app.apply_preset(PresetProfile::Cpc30Data);
+            app.handle_action(Action::OpenEraseModal);
+            assert_eq!(app.head_selection, HeadSelection::Head0);
+            app.toggle_head(); // Head1
+            app.toggle_head(); // Both
+            assert_eq!(app.head_selection, HeadSelection::Both);
+
+            // Simulate D -> Y (EraseDisk with Both)
+            let range = TrackRange::full_disk(app.erase_target_tracks);
+            let head_sel = app.head_selection;
+            app.handle_action(Action::EraseDisk { range, head_sel });
+            let _ = tx_cmd.send(HwCmd::EraseDisk { range, head_sel });
+            assert_eq!(app.head_selection, HeadSelection::Both);
+            assert_eq!(
+                rx_cmd.try_recv().unwrap(),
+                HwCmd::EraseDisk {
+                    range: TrackRange::new(0, 39),
+                    head_sel: HeadSelection::Both,
+                }
+            );
+
+            // Simulate R -> Enter -> Y (EraseRange with Head1)
+            app.handle_action(Action::OpenEraseModal);
+            app.toggle_head(); // Head0 -> Head1
+            app.open_range_modal(RangeModalKind::Erase);
+            app.range_input_start = "5".to_string();
+            app.range_input_end = "8".to_string();
+            let (erange, kind) = app.validate_and_apply_range().expect("valid erase range");
+            assert_eq!(kind, RangeModalKind::Erase);
+            let ehead = app.head_selection;
+            assert_eq!(ehead, HeadSelection::Head1);
+            app.handle_action(Action::EraseDisk {
+                range: erange,
+                head_sel: ehead,
+            });
+            let _ = tx_cmd.send(HwCmd::EraseDisk {
+                range: erange,
+                head_sel: ehead,
+            });
+            assert_eq!(
+                rx_cmd.try_recv().unwrap(),
+                HwCmd::EraseDisk {
+                    range: TrackRange::new(5, 8),
+                    head_sel: HeadSelection::Head1,
+                }
+            );
+    }
+
+    #[test]
+    fn test_format_modal_default_os_ready_geometry_and_profile_priority() {
+        // 1. Default System FS Init is OS-Ready; [S] toggles to Blank (Raw 0xE5) and back
+        let mut app = App::with_full_preset_config(
+            0,
+            BusType::IbmPc,
+            StepMode::Single,
+            PresetProfile::Pc35Hd,
+        );
+        assert_eq!(app.format_fs_mode, FsInitMode::OsReady);
+        assert_eq!(FsInitMode::default(), FsInitMode::OsReady);
+        app.toggle_format_fs_mode();
+        assert_eq!(app.format_fs_mode, FsInitMode::Blank);
+        assert_eq!(app.format_fs_mode.label(), "Blank (Raw 0xE5)");
+        app.toggle_format_fs_mode();
+        assert_eq!(app.format_fs_mode, FsInitMode::OsReady);
+
+        // 2. Auto geometry recalculation (40 vs 80 tracks, double_step, default head) on profile change
+        app.handle_action(Action::OpenFormatModal);
+        assert_eq!(app.format_target_tracks, 80);
+        assert_eq!(app.step_mode, StepMode::Single);
+        assert_eq!(app.head_selection, HeadSelection::Both);
+
+        // Switch to Pc525DdOnHd -> 40 tracks + Double step + Both
+        app.handle_action(Action::SetPreset(PresetProfile::Pc525DdOnHd));
+        assert_eq!(app.format_target_tracks, 40);
+        assert_eq!(app.step_mode, StepMode::Double);
+        assert_eq!(app.head_selection, HeadSelection::Both);
+
+        // Switch to Cpc30Data -> 40 tracks + Single step + Head0
+        app.handle_action(Action::SetPreset(PresetProfile::Cpc30Data));
+        assert_eq!(app.format_target_tracks, 40);
+        assert_eq!(app.step_mode, StepMode::Single);
+        assert_eq!(app.head_selection, HeadSelection::Head0);
+
+        // Switch to Amiga35Dd -> 80 tracks + Single step + Both
+        app.handle_action(Action::SetPreset(PresetProfile::Amiga35Dd));
+        assert_eq!(app.format_target_tracks, 80);
+        assert_eq!(app.step_mode, StepMode::Single);
+        assert_eq!(app.head_selection, HeadSelection::Both);
+
+        // 3. Absolute priority of Format modal profile over main screen profile (even with stale HW status)
+        let stale_hd_status = DriveStatus {
+            preset: PresetProfile::Pc35Hd,
+            disk_format: DiskFormat::IbmPc,
+            bitrate: 500,
+            mode: DisplayMode::None,
+            ..Default::default()
+        };
+        app.handle_hw_message(stale_hd_status.clone());
+        assert_eq!(app.preset, PresetProfile::Amiga35Dd);
+        assert_eq!(app.status.preset, PresetProfile::Amiga35Dd);
+
+        // Launch FormatDisk with Amiga35Dd while main screen was originally Pc35Hd
+        let chosen_preset = app.preset;
+        app.show_format_modal = false;
+        app.apply_preset(chosen_preset);
+        app.handle_action(Action::FormatDisk {
+            range: TrackRange::full_disk(app.format_target_tracks),
+            head_sel: app.head_selection,
+            verify: app.format_verify,
+            fs_mode: app.format_fs_mode,
+        });
+        // Even if a stale pre-format HD packet arrives before worker starts, active profile stays Amiga35Dd
+        app.handle_hw_message(stale_hd_status);
+        assert_eq!(app.preset, PresetProfile::Amiga35Dd);
+        assert_eq!(app.status.preset, PresetProfile::Amiga35Dd);
+        assert_eq!(app.status.disk_format, DiskFormat::AmigaDos);
+    }
+
+    #[test]
+    fn test_format_progress_completed_with_errors_and_retries_display() {
+        let status = DriveStatus {
+            preset: PresetProfile::Pc35Dd,
+            mode: DisplayMode::Format,
+            format_progress: Some(FormatProgress {
+                current_track: 0,
+                current_head: 0,
+                total_tracks: 80,
+                total_heads: 2,
+                step: FormatStep::Error,
+                completed_passes: 160,
+                total_passes: 160,
+                verification_ok: false,
+                retry_count: 2,
+                total_retries: 5,
+                failed_tracks: vec![(12, 0), (47, 1)],
+                retry_events: Vec::new(),
+                quality_pct: 60,
+                crc_errors: 2,
+                verified_sectors: 7,
+                expected_sectors: 9,
+                elapsed_secs: 75.0,
+                eta_secs: 0.0,
+                message: "Completed with Errors: T12 H0, T47 H1".to_string(),
+                start_time: Some(std::time::SystemTime::now()),
+            }),
+            ..Default::default()
+        };
+        let lines = build_format_progress_lines(&status);
+        let text: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(text.contains("Retries: 5"));
+        assert!(text.contains("Completed with Errors"));
+        assert!(text.contains("T12 H0, T47 H1"));
+    }
+
+    #[test]
+    fn test_format_retry_log_single_line_and_truncation() {
+        use crate::hw::RetryEvent;
+        use crate::ui::format_retry_events_line;
+
+        // 1. Direct formatting helper: R1 OK, R2 TRK00 OK
+        let two_events = vec![
+            RetryEvent {
+                cyl: 35,
+                head: 0,
+                reason: "Blank 0/9".to_string(),
+                recovered_attempt: Some(2),
+            },
+            RetryEvent {
+                cyl: 62,
+                head: 1,
+                reason: "CHRN".to_string(),
+                recovered_attempt: Some(3),
+            },
+        ];
+        assert_eq!(
+            format_retry_events_line(&two_events),
+            "T35 H0 (Blank 0/9 -> R1 OK), T62 H1 (CHRN -> R2 TRK00 OK)"
+        );
+
+        // 2. Truncation beyond 3 entries with ", +N more" (including FAIL)
+        let five_events = vec![
+            RetryEvent {
+                cyl: 5,
+                head: 0,
+                reason: "Blank 0/9".to_string(),
+                recovered_attempt: Some(2),
+            },
+            RetryEvent {
+                cyl: 35,
+                head: 0,
+                reason: "CRC".to_string(),
+                recovered_attempt: Some(3),
+            },
+            RetryEvent {
+                cyl: 62,
+                head: 1,
+                reason: "Missing 7/9".to_string(),
+                recovered_attempt: None,
+            },
+            RetryEvent {
+                cyl: 70,
+                head: 0,
+                reason: "CHRN".to_string(),
+                recovered_attempt: Some(2),
+            },
+            RetryEvent {
+                cyl: 79,
+                head: 1,
+                reason: "CRC".to_string(),
+                recovered_attempt: Some(3),
+            },
+        ];
+        assert_eq!(
+            format_retry_events_line(&five_events),
+            "T05 H0 (Blank 0/9 -> R1 OK), T35 H0 (CRC -> R2 TRK00 OK), T62 H1 (Missing 7/9 -> FAIL), +2 more"
+        );
+
+        // 3. TUI rendering: shown on a single line directly under Message when Completed & total_retries > 0
+        let status_with_retries = DriveStatus {
+            preset: PresetProfile::Pc35Dd,
+            mode: DisplayMode::Format,
+            format_progress: Some(FormatProgress {
+                step: FormatStep::Completed,
+                completed_passes: 160,
+                total_passes: 160,
+                verification_ok: true,
+                total_retries: 3,
+                retry_events: two_events.clone(),
+                message: "Format Completed OK".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let lines = build_format_progress_lines(&status_with_retries);
+        let rendered_lines: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+        let msg_idx = rendered_lines
+            .iter()
+            .position(|l| l.starts_with("Message        : "))
+            .expect("Message line missing");
+        assert_eq!(
+            rendered_lines[msg_idx + 1],
+            "Retry Log       : T35 H0 (Blank 0/9 -> R1 OK), T62 H1 (CHRN -> R2 TRK00 OK)"
+        );
+
+        // 4. TUI rendering: hidden when total_retries == 0
+        let status_no_retries = DriveStatus {
+            preset: PresetProfile::Pc35Dd,
+            mode: DisplayMode::Format,
+            format_progress: Some(FormatProgress {
+                step: FormatStep::Completed,
+                completed_passes: 160,
+                total_passes: 160,
+                verification_ok: true,
+                total_retries: 0,
+                retry_events: Vec::new(),
+                message: "Format Completed OK".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let lines_nominal = build_format_progress_lines(&status_no_retries);
+        let text_nominal: String = lines_nominal
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(!text_nominal.contains("Retry Log"));
     }
 }
 

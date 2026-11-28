@@ -338,8 +338,8 @@ pub enum HwCmd {
     ToggleBeep,
     SetVerbose(bool),
     SetBeep(bool),
-    FormatTrack { track: u8, head_sel: HeadSelection, verify: bool, fs_mode: FsInitMode },
-    FormatDisk { range: TrackRange, head_sel: HeadSelection, verify: bool, fs_mode: FsInitMode },
+    FormatTrack { track: u8, head_sel: HeadSelection, verify: bool, fs_mode: FsInitMode, preset: PresetProfile },
+    FormatDisk { range: TrackRange, head_sel: HeadSelection, verify: bool, fs_mode: FsInitMode, preset: PresetProfile },
     EraseTrack { track: u8, head_sel: HeadSelection },
     EraseDisk { range: TrackRange, head_sel: HeadSelection },
     Stop,
@@ -3800,7 +3800,9 @@ pub fn handle_command(
             );
             let _ = tx_status.send(status.clone());
         }
-        HwCmd::FormatTrack { track, head_sel, verify, fs_mode } => {
+        HwCmd::FormatTrack { track, head_sel, verify, fs_mode, preset } => {
+            apply_hw_preset_to_status(status, preset);
+            gw_set_density_pin(port, status.bus_type, status.density);
             let mut track_buffer = MfmTrackBuffer::new();
             let _ = execute_format_track(
                 port,
@@ -3814,7 +3816,9 @@ pub fn handle_command(
                 &mut track_buffer,
             );
         }
-        HwCmd::FormatDisk { range, head_sel, verify, fs_mode } => {
+        HwCmd::FormatDisk { range, head_sel, verify, fs_mode, preset } => {
+            apply_hw_preset_to_status(status, preset);
+            gw_set_density_pin(port, status.bus_type, status.density);
             let mut track_buffer = MfmTrackBuffer::new();
             let _ = execute_format_disk(
                 port,
@@ -3850,6 +3854,133 @@ pub fn handle_command(
         }
     }
     should_exit
+}
+
+/// Result of strict CHRN + CRC Read-After-Write verification for a formatted track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrictVerifyResult {
+    pub passed: bool,
+    pub valid_sectors: u8,
+    pub expected_sectors: u8,
+    pub crc_errors: u8,
+    pub cyl_mismatches: usize,
+    pub head_mismatches: usize,
+    pub size_mismatches: usize,
+    pub missing_ids: Vec<u8>,
+}
+
+/// Strictly verifies decoded sectors against the target `PresetProfile`'s exact CHRN geometry:
+/// - `crc_errors == 0`
+/// - `valid_sectors == expected_sectors` (exact full set from `preset.expected_sector_ids()`)
+/// - Every decoded sector matches `C == expected_cyl`, `H == expected_head`, `N == 2` (512 bytes),
+///   and `crc_ok && status == SectorStatus::Ok`.
+/// Rejects blank `0/N` tracks, missing sectors, CRC errors, wrong size codes, or off-cylinder reads.
+pub fn verify_track_chrn_strict(
+    preset: PresetProfile,
+    expected_cyl: u8,
+    expected_head: u8,
+    sectors: &[DecodedSector],
+) -> StrictVerifyResult {
+    let expected_ids = preset.expected_sector_ids();
+    let expected_sectors = expected_ids.len() as u8;
+
+    let mut crc_errors = 0u8;
+    let mut cyl_mismatches = 0usize;
+    let mut head_mismatches = 0usize;
+    let mut size_mismatches = 0usize;
+    let mut matched_ids = std::collections::HashSet::with_capacity(expected_ids.len());
+
+    for sec in sectors {
+        let sec_crc_ok = sec.crc_ok && sec.status == SectorStatus::Ok;
+        if !sec_crc_ok {
+            crc_errors = crc_errors.saturating_add(1);
+        }
+        if sec.cyl != expected_cyl {
+            cyl_mismatches += 1;
+        }
+        if sec.head != expected_head {
+            head_mismatches += 1;
+        }
+        if sec.size_code != 2 {
+            size_mismatches += 1;
+        }
+        if sec_crc_ok
+            && sec.cyl == expected_cyl
+            && sec.head == expected_head
+            && sec.size_code == 2
+            && expected_ids.contains(&sec.sec_id)
+        {
+            matched_ids.insert(sec.sec_id);
+        }
+    }
+
+    let missing_ids: Vec<u8> = expected_ids
+        .iter()
+        .copied()
+        .filter(|id| !matched_ids.contains(id))
+        .collect();
+    let valid_sectors = matched_ids.len() as u8;
+
+    let passed = expected_sectors > 0
+        && !sectors.is_empty()
+        && crc_errors == 0
+        && cyl_mismatches == 0
+        && head_mismatches == 0
+        && size_mismatches == 0
+        && missing_ids.is_empty()
+        && valid_sectors == expected_sectors;
+
+    StrictVerifyResult {
+        passed,
+        valid_sectors,
+        expected_sectors,
+        crc_errors,
+        cyl_mismatches,
+        head_mismatches,
+        size_mismatches,
+        missing_ids,
+    }
+}
+
+/// Formats a list of failed `(cyl, head)` tracks as `"T05 H0, T12 H1"`.
+pub fn format_failed_tracks_list(failed: &[(u8, u8)]) -> String {
+    failed
+        .iter()
+        .map(|(c, h)| format!("T{:02} H{}", c, h))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Classifies the short technical reason of a failed strict verification pass:
+/// `"CHRN"`, `"CRC"`, `"Blank 0/N"`, or `"Missing X/N"`.
+pub fn classify_retry_reason(strict: &StrictVerifyResult) -> String {
+    if strict.cyl_mismatches > 0 || strict.head_mismatches > 0 || strict.size_mismatches > 0 {
+        "CHRN".to_string()
+    } else if strict.crc_errors > 0 {
+        "CRC".to_string()
+    } else if strict.valid_sectors == 0 {
+        format!("Blank 0/{}", strict.expected_sectors)
+    } else {
+        format!("Missing {}/{}", strict.valid_sectors, strict.expected_sectors)
+    }
+}
+
+/// Synchronizes all geometry-dependent fields of `DriveStatus` with the target `PresetProfile`.
+/// Used before low-level formatting so the hardware worker always synthesizes MFM tracks and
+/// filesystem structures (BPB, FAT, Root Dir) for the exact preset confirmed in the UI.
+pub fn apply_hw_preset_to_status(status: &mut DriveStatus, preset: PresetProfile) {
+    status.preset = preset;
+    status.disk_format = preset.format_profile();
+    status.step_mode = preset.default_step();
+    status.bitrate = preset.target_data_rate();
+    status.density = status.bitrate == 500;
+    let max_logical = if preset.is_48_tpi() || status.step_mode == StepMode::Double {
+        39
+    } else {
+        79
+    };
+    status.track = status.track.min(max_logical);
+    status.target_track = status.target_track.min(max_logical);
 }
 
 /// Executes a low-level format and read-after-write verification on a single cylinder and head
@@ -3910,7 +4041,15 @@ pub fn execute_format_track_single(
 
     let start_time = Instant::now();
     let mut verified_ok = false;
-    let max_attempts = if verify { 3 } else { 1 };
+    let mut initial_fail_reason: Option<String> = None;
+    let mut recovered_attempt: Option<u8> = None;
+    let max_attempts: u8 = if verify { 3 } else { 1 };
+    let base_total_retries = status
+        .format_progress
+        .as_ref()
+        .map(|p| p.total_retries)
+        .unwrap_or(0);
+    let expected_sectors_profile = status.preset.expected_sector_ids().len() as u8;
 
     for attempt in 0..max_attempts {
         let step = if attempt == 0 {
@@ -3919,16 +4058,31 @@ pub fn execute_format_track_single(
             FormatStep::Retrying
         };
 
-        status.log_msg = if attempt == 0 {
-            format!("Formatting Track {:02} Head {} (Writing flux)...", target_track, target_head)
+        // Attempt 1 (Retry 1): immediate in-place rewrite + verify (no head movement).
+        // Attempt 2 (Retry 2): Recalibrate (Track 00) + Seek back to target cylinder before rewrite.
+        if attempt == 2 {
+            status.log_msg = format!(
+                "Formatting Track {:02} Head {}: Retry 2/2 (Recalibrate Track 00 + Seek)...",
+                target_track, target_head
+            );
+            let _ = gw_send_raw(port, &build_seek_packet(0), 0);
+            thread::sleep(Duration::from_millis(HEAD_SETTLE_TIME_MS));
+            let _ = gw_send_raw(port, &build_seek_packet(phys_cyl), 0);
+            thread::sleep(Duration::from_millis(FORMAT_HEAD_SETTLE_MS));
+            let _ = gw_send_raw(port, &build_head_packet(target_head), 0);
+            thread::sleep(Duration::from_millis(FORMAT_HEAD_SWITCH_SETTLE_MS));
         } else {
-            format!("Formatting Track {:02} Head {}: Retry attempt {}/2...", target_track, target_head, attempt)
-        };
+            status.log_msg = if attempt == 0 {
+                format!("Formatting Track {:02} Head {} (Writing flux)...", target_track, target_head)
+            } else {
+                format!("Formatting Track {:02} Head {}: Retry 1/2 (In-place rewrite)...", target_track, target_head)
+            };
+        }
 
-        let (tot_tracks, tot_heads, tot_passes, comp_passes, prev_elapsed, prev_eta, prev_start_time) = if let Some(ref p) = status.format_progress {
-            (p.total_tracks, p.total_heads, p.total_passes, p.completed_passes, p.elapsed_secs, p.eta_secs, p.start_time)
+        let (tot_tracks, tot_heads, tot_passes, comp_passes, prev_elapsed, prev_eta, prev_start_time, prev_failed, prev_retry_events) = if let Some(ref p) = status.format_progress {
+            (p.total_tracks, p.total_heads, p.total_passes, p.completed_passes, p.elapsed_secs, p.eta_secs, p.start_time, p.failed_tracks.clone(), p.retry_events.clone())
         } else {
-            (1, 1, 1, 0, 0.0, 0.0, None)
+            (1, 1, 1, 0, 0.0, 0.0, None, Vec::new(), Vec::new())
         };
 
         let prog = FormatProgress {
@@ -3941,10 +4095,13 @@ pub fn execute_format_track_single(
             total_passes: tot_passes,
             verification_ok: false,
             retry_count: attempt,
+            total_retries: base_total_retries.saturating_add(attempt as u16),
+            failed_tracks: prev_failed,
+            retry_events: prev_retry_events,
             quality_pct: 100,
             crc_errors: 0,
             verified_sectors: 0,
-            expected_sectors: status.preset.format_profile().expected_sector_count(status.bitrate, 0),
+            expected_sectors: expected_sectors_profile,
             elapsed_secs: if tot_passes > 1 { prev_elapsed } else { start_time.elapsed().as_secs_f64() },
             eta_secs: prev_eta,
             message: status.log_msg.clone(),
@@ -3973,10 +4130,23 @@ pub fn execute_format_track_single(
                 return false;
             }
             Err(e) => {
+                if initial_fail_reason.is_none() {
+                    initial_fail_reason = Some(format!("Blank 0/{}", expected_sectors_profile));
+                }
                 status.log_msg = format!("Format Track {:02} H{} error: {}", target_track, target_head, e);
                 if let Some(ref mut p) = status.format_progress {
                     p.step = FormatStep::Error;
                     p.message = e.to_string();
+                    if attempt + 1 >= max_attempts {
+                        if let Some(reason) = initial_fail_reason.take() {
+                            p.retry_events.push(RetryEvent {
+                                cyl: target_track,
+                                head: target_head,
+                                reason,
+                                recovered_attempt: None,
+                            });
+                        }
+                    }
                 }
                 let _ = tx_status.send(status.clone());
                 if attempt + 1 >= max_attempts {
@@ -3991,8 +4161,8 @@ pub fn execute_format_track_single(
             verified_ok = true;
             if let Some(ref mut p) = status.format_progress {
                 p.verification_ok = true;
-                p.verified_sectors = status.preset.format_profile().expected_sector_count(status.bitrate, 0);
-                p.expected_sectors = p.verified_sectors;
+                p.verified_sectors = expected_sectors_profile;
+                p.expected_sectors = expected_sectors_profile;
                 if p.total_passes <= 1 {
                     p.elapsed_secs = start_time.elapsed().as_secs_f64();
                 }
@@ -4000,50 +4170,65 @@ pub fn execute_format_track_single(
             break;
         }
 
-        // 5. Read-After-Write Verification Pass
+        // 5. Read-After-Write Verification Pass (strict CHRN + CRC, 0 ms extra delay on valid track)
         if let Some(ref mut p) = status.format_progress {
             p.step = FormatStep::Verifying;
-            p.message = "Verifying written sectors & CRC...".to_string();
+            p.message = "Verifying written sectors (CHRN & CRC)...".to_string();
         }
         status.log_msg = format!("Verifying Track {:02} Head {} (Read-After-Write)...", target_track, target_head);
         let _ = tx_status.send(status.clone());
 
         let diag = read_and_decode_track_diagnostic(port, target_track, status, tx_status);
-        let sectors_found = diag.sectors.len();
-        let expected = status.disk_format.expected_sector_count(status.bitrate, sectors_found as u8);
-        let valid_sectors = diag.on_track_count as u8;
-        let crc_errors = diag.crc_err_count as u8;
+        let strict = verify_track_chrn_strict(status.preset, target_track, target_head, &diag.sectors);
         let quality_pct = diag.alignment_pct.round().clamp(0.0, 100.0) as u8;
 
-        // Immediately fail verification when no sectors were decoded on a track expecting sectors
-        let pass_ok = if sectors_found == 0 && expected > 0 {
-            false
-        } else {
-            expected > 0 && valid_sectors >= expected && crc_errors == 0
-        };
-
         if let Some(ref mut p) = status.format_progress {
-            p.verified_sectors = valid_sectors;
-            p.expected_sectors = expected;
-            p.crc_errors = crc_errors;
+            p.verified_sectors = strict.valid_sectors;
+            p.expected_sectors = strict.expected_sectors;
+            p.crc_errors = strict.crc_errors;
             p.quality_pct = quality_pct;
-            p.verification_ok = pass_ok;
+            p.verification_ok = strict.passed;
             if p.total_passes <= 1 {
                 p.elapsed_secs = start_time.elapsed().as_secs_f64();
             }
         }
 
-        if pass_ok {
+        if strict.passed {
             verified_ok = true;
+            if attempt > 0 {
+                recovered_attempt = Some(attempt + 1);
+            }
             break;
         }
-        if sectors_found == 0 && expected > 0 {
-            status.log_msg = format!(
-                "Verify T{:02} H{} FAILED immediately: 0/{} sectors found (NO DATA)",
-                target_track, target_head, expected
-            );
-            let _ = tx_status.send(status.clone());
-            break;
+
+        if initial_fail_reason.is_none() {
+            initial_fail_reason = Some(classify_retry_reason(&strict));
+        }
+
+        status.log_msg = format!(
+            "Verify T{:02} H{} fail (attempt {}/{}): {}/{} sect, {} CRC, {} cyl/{} head/{} size err",
+            target_track,
+            target_head,
+            attempt + 1,
+            max_attempts,
+            strict.valid_sectors,
+            strict.expected_sectors,
+            strict.crc_errors,
+            strict.cyl_mismatches,
+            strict.head_mismatches,
+            strict.size_mismatches
+        );
+        let _ = tx_status.send(status.clone());
+    }
+
+    if let Some(reason) = initial_fail_reason {
+        if let Some(ref mut p) = status.format_progress {
+            p.retry_events.push(RetryEvent {
+                cyl: target_track,
+                head: target_head,
+                reason,
+                recovered_attempt: if verified_ok { recovered_attempt } else { None },
+            });
         }
     }
 
@@ -4103,6 +4288,43 @@ pub fn execute_format_track(
     let heads = head_sel.heads();
     let total_heads = heads.len() as u8;
     let total_passes = total_heads as u16;
+    status.head_select = head_sel;
+    status.head = heads.first().copied().unwrap_or(0);
+    status.format_progress = Some(FormatProgress {
+        current_track: target_track,
+        current_head: status.head,
+        total_tracks: 1,
+        total_heads,
+        step: FormatStep::Writing,
+        completed_passes: 0,
+        total_passes,
+        verification_ok: false,
+        retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
+        quality_pct: 100,
+        crc_errors: 0,
+        verified_sectors: 0,
+        expected_sectors: status.preset.expected_sector_ids().len() as u8,
+        elapsed_secs: 0.0,
+        eta_secs: 0.0,
+        message: format!("Formatting Track {:02} ({})...", target_track, head_sel.conf_label()),
+        start_time: Some(std::time::SystemTime::now()),
+    });
+
+    // 1. Check Write-Protect pin immediately before writing
+    if query_write_protect(port, status.bus_type, status.drive_unit, status.motor_on, status.head) == Some(true) {
+        status.write_protect = true;
+        status.write_protected = true;
+        status.log_msg = format!("Format Track {:02} ABORTED: Disk is WRITE-PROTECTED!", target_track);
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Error;
+            p.message = "Write Protected".to_string();
+        }
+        let _ = tx_status.send(status.clone());
+        return false;
+    }
 
     // 2. Ensure Motor is ON & Spindle stabilized
     if !status.motor_on {
@@ -4116,6 +4338,7 @@ pub fn execute_format_track(
     }
 
     let mut completed_passes = 0u16;
+    let mut failed_tracks: Vec<(u8, u8)> = Vec::new();
     let start_time = Instant::now();
 
     for &head in heads {
@@ -4168,22 +4391,54 @@ pub fn execute_format_track(
         );
 
         if !ok {
-            return false;
+            if status.write_protect {
+                return false;
+            }
+            failed_tracks.push((target_track, head));
         }
 
         completed_passes += 1;
         if let Some(ref mut p) = status.format_progress {
             p.completed_passes = completed_passes;
             p.elapsed_secs = start_time.elapsed().as_secs_f64();
+            p.failed_tracks = failed_tracks.clone();
         }
     }
 
-    status.log_msg = format!(
-        "Track {:02} Format {} (SUCCESS, {:.1}s)",
-        target_track, head_sel.conf_label(), start_time.elapsed().as_secs_f64()
-    );
-    let _ = tx_status.send(status.clone());
-    true
+    let elapsed = start_time.elapsed().as_secs_f64();
+    if failed_tracks.is_empty() {
+        status.log_msg = format!(
+            "Track {:02} Format {} (SUCCESS, {:.1}s)",
+            target_track, head_sel.conf_label(), elapsed
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Completed;
+            p.verification_ok = true;
+            p.completed_passes = total_passes;
+            p.elapsed_secs = elapsed;
+            p.eta_secs = 0.0;
+            p.message = "Track Format Completed OK".to_string();
+        }
+        let _ = tx_status.send(status.clone());
+        true
+    } else {
+        let failed_list = format_failed_tracks_list(&failed_tracks);
+        status.log_msg = format!(
+            "Track {:02} Format Completed with Errors ({} failed: {}, {:.1}s)",
+            target_track, failed_tracks.len(), failed_list, elapsed
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Error;
+            p.verification_ok = false;
+            p.failed_tracks = failed_tracks;
+            p.completed_passes = total_passes;
+            p.elapsed_secs = elapsed;
+            p.eta_secs = 0.0;
+            p.message = format!("Completed with Errors: {}", failed_list);
+        }
+        let _ = tx_status.send(status.clone());
+        false
+    }
 }
 
 /// Executes a full multi-track low-level format and read-after-write verification on the specified track range
@@ -4213,6 +4468,8 @@ pub fn execute_format_disk(
     let heads = head_sel.heads();
     let total_heads = heads.len() as u8;
     let total_passes = (total_tracks as u16) * (total_heads as u16);
+    status.head_select = head_sel;
+    status.head = heads.first().copied().unwrap_or(0);
 
     // 2. Ensure Motor is ON & Spindle stabilized
     if !status.motor_on {
@@ -4226,6 +4483,7 @@ pub fn execute_format_disk(
     }
 
     let mut completed_passes = 0u16;
+    let mut failed_tracks: Vec<(u8, u8)> = Vec::new();
     let start_time = Instant::now();
     let start_sys_time = std::time::SystemTime::now();
 
@@ -4239,16 +4497,33 @@ pub fn execute_format_disk(
         total_passes,
         verification_ok: false,
         retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
         quality_pct: 100,
         crc_errors: 0,
         verified_sectors: 0,
-        expected_sectors: status.preset.format_profile().expected_sector_count(status.bitrate, 0),
+        expected_sectors: status.preset.expected_sector_ids().len() as u8,
         elapsed_secs: 0.0,
         eta_secs: 0.0,
         message: format!("Starting Format (Tracks {:02}..{:02}, {})...", range.start, range.end, head_sel.conf_label()),
         start_time: Some(start_sys_time),
     };
     status.format_progress = Some(prog);
+
+    // 1. Check Write-Protect pin immediately before writing
+    if query_write_protect(port, status.bus_type, status.drive_unit, status.motor_on, status.head) == Some(true) {
+        status.write_protect = true;
+        status.write_protected = true;
+        status.log_msg = String::from("Disk Format ABORTED: Disk is WRITE-PROTECTED!");
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Error;
+            p.message = "Write Protected".to_string();
+        }
+        let _ = tx_status.send(status.clone());
+        return false;
+    }
+
     let _ = tx_status.send(status.clone());
 
     for cyl in range.start..=range.end {
@@ -4297,6 +4572,7 @@ pub fn execute_format_disk(
                 p.completed_passes = completed_passes;
                 p.elapsed_secs = elapsed;
                 p.eta_secs = eta;
+                p.failed_tracks = failed_tracks.clone();
             }
 
             let ok = execute_format_track_single(
@@ -4316,6 +4592,7 @@ pub fn execute_format_disk(
                 if status.write_protect {
                     return false;
                 }
+                failed_tracks.push((cyl, head));
             }
 
             completed_passes += 1;
@@ -4327,6 +4604,7 @@ pub fn execute_format_disk(
                 p.total_passes = total_passes;
                 p.completed_passes = completed_passes;
                 p.elapsed_secs = start_time.elapsed().as_secs_f64();
+                p.failed_tracks = failed_tracks.clone();
             }
             let _ = tx_status.send(status.clone());
         }
@@ -4340,22 +4618,45 @@ pub fn execute_format_disk(
     thread::sleep(Duration::from_millis(FORMAT_HEAD_SETTLE_MS));
 
     let elapsed = start_time.elapsed().as_secs_f64();
-    status.log_msg = format!(
-        "Format COMPLETED successfully! (Tracks {:02}..{:02}, {} tracks, {}, total {:.1}s)",
-        range.start, range.end, total_tracks, head_sel.conf_label(), elapsed
-    );
-    if let Some(ref mut p) = status.format_progress {
-        p.step = FormatStep::Completed;
-        p.current_track = 0;
-        p.current_head = 0;
-        p.completed_passes = total_passes;
-        p.verification_ok = true;
-        p.elapsed_secs = elapsed;
-        p.eta_secs = 0.0;
-        p.message = "Format Completed OK".to_string();
+    if failed_tracks.is_empty() {
+        status.log_msg = format!(
+            "Format COMPLETED successfully! (Tracks {:02}..{:02}, {} tracks, {}, total {:.1}s)",
+            range.start, range.end, total_tracks, head_sel.conf_label(), elapsed
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Completed;
+            p.current_track = 0;
+            p.current_head = 0;
+            p.completed_passes = total_passes;
+            p.verification_ok = true;
+            p.elapsed_secs = elapsed;
+            p.eta_secs = 0.0;
+            p.message = "Format Completed OK".to_string();
+        }
+        let _ = tx_status.send(status.clone());
+        true
+    } else {
+        let failed_list = format_failed_tracks_list(&failed_tracks);
+        status.log_msg = format!(
+            "Format Completed with Errors ({} failed: {}, total {:.1}s)",
+            failed_tracks.len(),
+            failed_list,
+            elapsed
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Error;
+            p.current_track = 0;
+            p.current_head = 0;
+            p.completed_passes = total_passes;
+            p.verification_ok = false;
+            p.failed_tracks = failed_tracks;
+            p.elapsed_secs = elapsed;
+            p.eta_secs = 0.0;
+            p.message = format!("Completed with Errors: {}", failed_list);
+        }
+        let _ = tx_status.send(status.clone());
+        false
     }
-    let _ = tx_status.send(status.clone());
-    true
 }
 
 /// Executes a low-level DC flux erase on a single cylinder and head
@@ -4420,6 +4721,9 @@ pub fn execute_erase_track_single(
         total_passes: tot_passes,
         verification_ok: false,
         retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
         quality_pct: 100,
         crc_errors: 0,
         verified_sectors: 0,
@@ -4498,6 +4802,30 @@ pub fn execute_erase_track(
     let heads = head_sel.heads();
     let total_heads = heads.len() as u8;
     let total_passes = total_heads as u16;
+    status.head_select = head_sel;
+    status.head = heads.first().copied().unwrap_or(0);
+    status.format_progress = Some(FormatProgress {
+        current_track: target_track,
+        current_head: status.head,
+        total_tracks: 1,
+        total_heads,
+        step: FormatStep::Erasing,
+        completed_passes: 0,
+        total_passes,
+        verification_ok: false,
+        retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
+        quality_pct: 100,
+        crc_errors: 0,
+        verified_sectors: 0,
+        expected_sectors: 0,
+        elapsed_secs: 0.0,
+        eta_secs: 0.0,
+        message: format!("Erasing Track {:02} ({})...", target_track, head_sel.conf_label()),
+        start_time: Some(std::time::SystemTime::now()),
+    });
 
     status.write_protect = false;
     status.write_protected = false;
@@ -4604,6 +4932,8 @@ pub fn execute_erase_disk(
     let heads = head_sel.heads();
     let total_heads = heads.len() as u8;
     let total_passes = (total_tracks as u16) * (total_heads as u16);
+    status.head_select = head_sel;
+    status.head = heads.first().copied().unwrap_or(0);
 
     // 2. Ensure Motor is ON & Spindle stabilized
     if !status.motor_on {
@@ -4630,6 +4960,9 @@ pub fn execute_erase_disk(
         total_passes,
         verification_ok: false,
         retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
         quality_pct: 100,
         crc_errors: 0,
         verified_sectors: 0,
@@ -5331,7 +5664,10 @@ fn handle_pauline_command(
             }
             let _ = tx_status.send(status.clone());
         }
-        HwCmd::FormatTrack { track, head_sel, verify, fs_mode } => {
+        HwCmd::FormatTrack { track, head_sel, verify, fs_mode, preset } => {
+            apply_hw_preset_to_status(status, preset);
+            let _ = backend.set_density(status.density);
+            let _ = backend.set_step_delay_us(pauline_step_delay_for_profile(preset));
             let mut track_buffer = MfmTrackBuffer::new();
             let _ = execute_pauline_format_track(
                 backend,
@@ -5345,7 +5681,10 @@ fn handle_pauline_command(
                 &mut track_buffer,
             );
         }
-        HwCmd::FormatDisk { range, head_sel, verify, fs_mode } => {
+        HwCmd::FormatDisk { range, head_sel, verify, fs_mode, preset } => {
+            apply_hw_preset_to_status(status, preset);
+            let _ = backend.set_density(status.density);
+            let _ = backend.set_step_delay_us(pauline_step_delay_for_profile(preset));
             let mut track_buffer = MfmTrackBuffer::new();
             let _ = execute_pauline_format_disk(
                 backend,
@@ -5384,12 +5723,9 @@ fn handle_pauline_command(
 }
 
 /// Hybrid Intelligent Mode constants for Pauline FPGA + Ethernet formatting
-const PAULINE_HYBRID_MIN_QUALITY_PCT: u8 = 75;
 const PAULINE_FORMAT_STEP_SETTLE_MS: u64 = 20;
 const PAULINE_VERIFY_300RPM_MS: u16 = 235;
 const PAULINE_VERIFY_360RPM_MS: u16 = 195;
-const PAULINE_DC_ERASE_300RPM_TICKS_72MHZ: u32 = 205 * 72_000;
-const PAULINE_DC_ERASE_360RPM_TICKS_72MHZ: u32 = 170 * 72_000;
 
 /// Pre-generates and LZ4-compresses all 50 MHz MFM flux tracks in memory before starting
 /// the Pauline formatting loop to eliminate CPU synthesis latency between passes.
@@ -5529,16 +5865,22 @@ fn execute_pauline_format_track_single(
     } else {
         PAULINE_VERIFY_300RPM_MS
     };
-    let dc_erase_ticks = if is_360_rpm {
-        PAULINE_DC_ERASE_360RPM_TICKS_72MHZ
-    } else {
-        PAULINE_DC_ERASE_300RPM_TICKS_72MHZ
-    };
 
     let start_time = Instant::now();
     let mut verified_ok = false;
-    // Pass 1 (nominal) + up to 2 DC-Erase recovery attempts
-    let max_attempts = if verify { 3 } else { 1 };
+    let mut initial_fail_reason: Option<String> = None;
+    let mut recovered_attempt: Option<u8> = None;
+    // Max 3 attempts total:
+    // - Attempt 0: nominal write + read-after-write verify (0 ms extra delay)
+    // - Attempt 1 (Retry 1): immediate in-place rewrite + verify (no head movement)
+    // - Attempt 2 (Retry 2): Recalibrate (Track 00) + Seek to target cyl + rewrite + verify
+    let max_attempts: u8 = if verify { 3 } else { 1 };
+    let base_total_retries = status
+        .format_progress
+        .as_ref()
+        .map(|p| p.total_retries)
+        .unwrap_or(0);
+    let expected_sectors_profile = status.preset.expected_sector_ids().len() as u8;
 
     for attempt in 0..max_attempts {
         let step = if attempt == 0 {
@@ -5547,19 +5889,32 @@ fn execute_pauline_format_track_single(
             FormatStep::Retrying
         };
 
-        status.log_msg = if attempt == 0 {
-            format!(
-                "Pauline Hybrid Format T{:02} H{} (Pass 1 INDEX-sync 50 MHz)...",
+        if attempt == 2 {
+            status.log_msg = format!(
+                "Pauline Format T{:02} H{}: Retry 2/2 (Recalibrate Track 00 + Seek)...",
                 target_track, target_head
-            )
+            );
+            let phys_cyl = target_track.saturating_mul(status.step_mode.multiplier());
+            let _ = backend.recalibrate();
+            let _ = backend.seek_track(phys_cyl);
+            thread::sleep(Duration::from_millis(PAULINE_FORMAT_STEP_SETTLE_MS));
+            let _ = backend.select_side(target_head);
+            thread::sleep(Duration::from_millis(HEAD_SWITCH_SETTLE_MS));
         } else {
-            format!(
-                "Pauline Hybrid Recovery T{:02} H{}: DC Erase + Rewrite ({}/2)...",
-                target_track, target_head, attempt
-            )
-        };
+            status.log_msg = if attempt == 0 {
+                format!(
+                    "Pauline Hybrid Format T{:02} H{} (Pass 1 INDEX-sync 50 MHz)...",
+                    target_track, target_head
+                )
+            } else {
+                format!(
+                    "Pauline Format T{:02} H{}: Retry 1/2 (In-place rewrite)...",
+                    target_track, target_head
+                )
+            };
+        }
 
-        let (tot_tracks, tot_heads, tot_passes, comp_passes, prev_elapsed, prev_eta, prev_start_time) =
+        let (tot_tracks, tot_heads, tot_passes, comp_passes, prev_elapsed, prev_eta, prev_start_time, prev_failed, prev_retry_events) =
             if let Some(ref p) = status.format_progress {
                 (
                     p.total_tracks,
@@ -5569,9 +5924,11 @@ fn execute_pauline_format_track_single(
                     p.elapsed_secs,
                     p.eta_secs,
                     p.start_time,
+                    p.failed_tracks.clone(),
+                    p.retry_events.clone(),
                 )
             } else {
-                (1, 1, 1, 0, 0.0, 0.0, None)
+                (1, 1, 1, 0, 0.0, 0.0, None, Vec::new(), Vec::new())
             };
 
         let prog = FormatProgress {
@@ -5584,13 +5941,13 @@ fn execute_pauline_format_track_single(
             total_passes: tot_passes,
             verification_ok: false,
             retry_count: attempt,
+            total_retries: base_total_retries.saturating_add(attempt as u16),
+            failed_tracks: prev_failed,
+            retry_events: prev_retry_events,
             quality_pct: 100,
             crc_errors: 0,
             verified_sectors: 0,
-            expected_sectors: status
-                .preset
-                .format_profile()
-                .expected_sector_count(status.bitrate, 0),
+            expected_sectors: expected_sectors_profile,
             elapsed_secs: if tot_passes > 1 {
                 prev_elapsed
             } else {
@@ -5603,59 +5960,14 @@ fn execute_pauline_format_track_single(
         status.format_progress = Some(prog);
         let _ = tx_status.send(status.clone());
 
-        // Smart DC Erase pre-wipe on recovery attempts (attempt >= 1)
-        if attempt > 0 {
-            if let Some(ref mut p) = status.format_progress {
-                p.step = FormatStep::Erasing;
-                p.message = format!(
-                    "DC Erase pre-wipe ({} ms) before retry {}/2...",
-                    if is_360_rpm { 170 } else { 205 },
-                    attempt
-                );
-            }
-            let _ = tx_status.send(status.clone());
-
-            match backend.erase_track(dc_erase_ticks) {
-                Ok(true) => {}
-                Ok(false) => {
-                    status.write_protect = true;
-                    status.write_protected = true;
-                    status.log_msg = format!(
-                        "Format Track {:02} H{} FAILED: Disk is WRITE-PROTECTED! (Pauline)",
-                        target_track, target_head
-                    );
-                    if let Some(ref mut p) = status.format_progress {
-                        p.step = FormatStep::Error;
-                        p.message = "Write Protected".to_string();
-                    }
-                    let _ = tx_status.send(status.clone());
-                    return false;
-                }
-                Err(e) => {
-                    status.log_msg = format!(
-                        "Pauline DC Erase recovery T{:02} H{} error: {}",
-                        target_track, target_head, e
-                    );
-                    let _ = tx_status.send(status.clone());
-                    if attempt + 1 >= max_attempts {
-                        return false;
-                    }
-                    continue;
-                }
-            }
-        }
-
         if !verify {
             match backend.write_preencoded_flux(encoded_track, true, true) {
                 Ok(true) => {
                     verified_ok = true;
                     if let Some(ref mut p) = status.format_progress {
                         p.verification_ok = true;
-                        p.verified_sectors = status
-                            .preset
-                            .format_profile()
-                            .expected_sector_count(status.bitrate, 0);
-                        p.expected_sectors = p.verified_sectors;
+                        p.verified_sectors = expected_sectors_profile;
+                        p.expected_sectors = expected_sectors_profile;
                         if p.total_passes <= 1 {
                             p.elapsed_secs = start_time.elapsed().as_secs_f64();
                         }
@@ -5717,6 +6029,9 @@ fn execute_pauline_format_track_single(
                 return false;
             }
             Err(e) => {
+                if initial_fail_reason.is_none() {
+                    initial_fail_reason = Some(format!("Blank 0/{}", expected_sectors_profile));
+                }
                 status.log_msg = format!(
                     "Pauline Format/Verify Track {:02} H{} error: {}",
                     target_track, target_head, e
@@ -5724,6 +6039,16 @@ fn execute_pauline_format_track_single(
                 if let Some(ref mut p) = status.format_progress {
                     p.step = FormatStep::Error;
                     p.message = e;
+                    if attempt + 1 >= max_attempts {
+                        if let Some(reason) = initial_fail_reason.take() {
+                            p.retry_events.push(RetryEvent {
+                                cyl: target_track,
+                                head: target_head,
+                                reason,
+                                recovered_attempt: None,
+                            });
+                        }
+                    }
                 }
                 let _ = tx_status.send(status.clone());
                 if attempt + 1 >= max_attempts {
@@ -5736,82 +6061,64 @@ fn execute_pauline_format_track_single(
         if let Some(ref mut p) = status.format_progress {
             p.step = FormatStep::Verifying;
             p.message = format!(
-                "Verifying sectors, CRC-16, (C,H) & MFM quality ({} ms)...",
+                "Verifying sectors, CHRN & CRC ({} ms)...",
                 verify_duration_ms
             );
         }
 
         let diag = decode_flux_to_track_diagnostic(decoded_gw, target_track, status, tx_status);
-        let sectors_found = diag.sectors.len();
-        let expected = status
-            .disk_format
-            .expected_sector_count(status.bitrate, sectors_found as u8);
-        let valid_sectors = diag.on_track_count as u8;
-        let crc_errors = diag.crc_err_count as u8;
-        let cyl_mismatches = diag
-            .sectors
-            .iter()
-            .filter(|s| s.cyl != target_track)
-            .count();
-        let head_mismatches = diag
-            .sectors
-            .iter()
-            .filter(|s| s.head != target_head)
-            .count();
+        let strict = verify_track_chrn_strict(status.preset, target_track, target_head, &diag.sectors);
         let quality_pct = diag
             .pll_quality_pct
             .unwrap_or_else(|| diag.alignment_pct.round().clamp(0.0, 100.0) as u8);
 
-        // Strict Hybrid verification: immediately fail if sectors_found == 0 with expected > 0;
-        // otherwise require (a) 100% sectors, (b) 0 CRC-16, (c) exact (Cyl, Head), (d) Q >= 75%
-        let pass_ok = if sectors_found == 0 && expected > 0 {
-            false
-        } else {
-            expected > 0
-                && valid_sectors >= expected
-                && crc_errors == 0
-                && cyl_mismatches == 0
-                && head_mismatches == 0
-                && quality_pct >= PAULINE_HYBRID_MIN_QUALITY_PCT
-        };
-
         if let Some(ref mut p) = status.format_progress {
-            p.verified_sectors = valid_sectors;
-            p.expected_sectors = expected;
-            p.crc_errors = crc_errors;
+            p.verified_sectors = strict.valid_sectors;
+            p.expected_sectors = strict.expected_sectors;
+            p.crc_errors = strict.crc_errors;
             p.quality_pct = quality_pct;
-            p.verification_ok = pass_ok;
+            p.verification_ok = strict.passed;
             if p.total_passes <= 1 {
                 p.elapsed_secs = start_time.elapsed().as_secs_f64();
             }
         }
 
-        if pass_ok {
+        if strict.passed {
             verified_ok = true;
-            break;
-        } else if sectors_found == 0 && expected > 0 {
-            status.log_msg = format!(
-                "Pauline Verify T{:02} H{} FAILED immediately: 0/{} sectors found (NO DATA)",
-                target_track, target_head, expected
-            );
-            let _ = tx_status.send(status.clone());
+            if attempt > 0 {
+                recovered_attempt = Some(attempt + 1);
+            }
             break;
         } else {
+            if initial_fail_reason.is_none() {
+                initial_fail_reason = Some(classify_retry_reason(&strict));
+            }
             status.log_msg = format!(
-                "Pauline Verify T{:02} H{} fail (attempt {}/{}): {}/{} sect, {} CRC, {} cyl/{} head err, Q={}% (< {}%)",
+                "Pauline Verify T{:02} H{} fail (attempt {}/{}): {}/{} sect, {} CRC, {} cyl/{} head/{} size err, Q={}%",
                 target_track,
                 target_head,
                 attempt + 1,
                 max_attempts,
-                valid_sectors,
-                expected,
-                crc_errors,
-                cyl_mismatches,
-                head_mismatches,
-                quality_pct,
-                PAULINE_HYBRID_MIN_QUALITY_PCT
+                strict.valid_sectors,
+                strict.expected_sectors,
+                strict.crc_errors,
+                strict.cyl_mismatches,
+                strict.head_mismatches,
+                strict.size_mismatches,
+                quality_pct
             );
             let _ = tx_status.send(status.clone());
+        }
+    }
+
+    if let Some(reason) = initial_fail_reason {
+        if let Some(ref mut p) = status.format_progress {
+            p.retry_events.push(RetryEvent {
+                cyl: target_track,
+                head: target_head,
+                reason,
+                recovered_attempt: if verified_ok { recovered_attempt } else { None },
+            });
         }
     }
 
@@ -5873,6 +6180,50 @@ fn execute_pauline_format_track(
     let heads = head_sel.heads();
     let total_heads = heads.len() as u8;
     let total_passes = total_heads as u16;
+    status.head_select = head_sel;
+    status.head = heads.first().copied().unwrap_or(0);
+    status.format_progress = Some(FormatProgress {
+        current_track: target_track,
+        current_head: status.head,
+        total_tracks: 1,
+        total_heads,
+        step: FormatStep::Writing,
+        completed_passes: 0,
+        total_passes,
+        verification_ok: false,
+        retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
+        quality_pct: 100,
+        crc_errors: 0,
+        verified_sectors: 0,
+        expected_sectors: status.preset.expected_sector_ids().len() as u8,
+        elapsed_secs: 0.0,
+        eta_secs: 0.0,
+        message: format!(
+            "Pauline Hybrid Format Track {:02} ({})...",
+            target_track,
+            head_sel.conf_label()
+        ),
+        start_time: Some(std::time::SystemTime::now()),
+    });
+
+    // Check Write-Protect status immediately before pre-encoding/writing
+    if matches!(backend.get_status(), Ok(st) if (st & 0x04) != 0) {
+        status.write_protect = true;
+        status.write_protected = true;
+        status.log_msg = format!(
+            "Pauline Format Track {:02} ABORTED: Disk is WRITE-PROTECTED!",
+            target_track
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Error;
+            p.message = "Write Protected".to_string();
+        }
+        let _ = tx_status.send(status.clone());
+        return false;
+    }
 
     // Pre-generate and LZ4-compress 50 MHz tracks in RAM before starting hardware loop
     let preencoded_map = match preencode_pauline_format_tracks(
@@ -5906,6 +6257,7 @@ fn execute_pauline_format_track(
     }
 
     let mut completed_passes = 0u16;
+    let mut failed_tracks: Vec<(u8, u8)> = Vec::new();
     let start_time = Instant::now();
 
     for (head_idx, &head) in heads.iter().enumerate() {
@@ -5962,24 +6314,59 @@ fn execute_pauline_format_track(
             head_idx == 0,
         );
         if !ok {
-            return false;
+            if status.write_protect {
+                return false;
+            }
+            failed_tracks.push((target_track, head));
         }
 
         completed_passes += 1;
         if let Some(ref mut p) = status.format_progress {
             p.completed_passes = completed_passes;
             p.elapsed_secs = start_time.elapsed().as_secs_f64();
+            p.failed_tracks = failed_tracks.clone();
         }
     }
 
-    status.log_msg = format!(
-        "Pauline Track {:02} Format {} (SUCCESS, {:.1}s)",
-        target_track,
-        head_sel.conf_label(),
-        start_time.elapsed().as_secs_f64()
-    );
-    let _ = tx_status.send(status.clone());
-    true
+    let elapsed = start_time.elapsed().as_secs_f64();
+    if failed_tracks.is_empty() {
+        status.log_msg = format!(
+            "Pauline Track {:02} Format {} (SUCCESS, {:.1}s)",
+            target_track,
+            head_sel.conf_label(),
+            elapsed
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Completed;
+            p.verification_ok = true;
+            p.completed_passes = total_passes;
+            p.elapsed_secs = elapsed;
+            p.eta_secs = 0.0;
+            p.message = "Track Format Completed OK".to_string();
+        }
+        let _ = tx_status.send(status.clone());
+        true
+    } else {
+        let failed_list = format_failed_tracks_list(&failed_tracks);
+        status.log_msg = format!(
+            "Pauline Track {:02} Format Completed with Errors ({} failed: {}, {:.1}s)",
+            target_track,
+            failed_tracks.len(),
+            failed_list,
+            elapsed
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Error;
+            p.verification_ok = false;
+            p.failed_tracks = failed_tracks;
+            p.completed_passes = total_passes;
+            p.elapsed_secs = elapsed;
+            p.eta_secs = 0.0;
+            p.message = format!("Completed with Errors: {}", failed_list);
+        }
+        let _ = tx_status.send(status.clone());
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6007,6 +6394,8 @@ fn execute_pauline_format_disk(
     let heads = head_sel.heads();
     let total_heads = heads.len() as u8;
     let total_passes = (total_tracks as u16) * (total_heads as u16);
+    status.head_select = head_sel;
+    status.head = heads.first().copied().unwrap_or(0);
 
     // Pre-generate & LZ4-compress all 50 MHz MFM streams in memory before starting format loop
     status.log_msg = format!(
@@ -6043,6 +6432,7 @@ fn execute_pauline_format_disk(
     }
 
     let mut completed_passes = 0u16;
+    let mut failed_tracks: Vec<(u8, u8)> = Vec::new();
     let start_time = Instant::now();
     let start_sys_time = std::time::SystemTime::now();
 
@@ -6056,13 +6446,13 @@ fn execute_pauline_format_disk(
         total_passes,
         verification_ok: false,
         retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
         quality_pct: 100,
         crc_errors: 0,
         verified_sectors: 0,
-        expected_sectors: status
-            .preset
-            .format_profile()
-            .expected_sector_count(status.bitrate, 0),
+        expected_sectors: status.preset.expected_sector_ids().len() as u8,
         elapsed_secs: 0.0,
         eta_secs: 0.0,
         message: format!(
@@ -6074,6 +6464,20 @@ fn execute_pauline_format_disk(
         ),
         start_time: Some(start_sys_time),
     });
+
+    // Check Write-Protect status immediately before writing
+    if matches!(backend.get_status(), Ok(st) if (st & 0x04) != 0) {
+        status.write_protect = true;
+        status.write_protected = true;
+        status.log_msg = String::from("Pauline Disk Format ABORTED: Disk is WRITE-PROTECTED!");
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Error;
+            p.message = "Write Protected".to_string();
+        }
+        let _ = tx_status.send(status.clone());
+        return false;
+    }
+
     let _ = tx_status.send(status.clone());
 
     for cyl in range.start..=range.end {
@@ -6125,6 +6529,7 @@ fn execute_pauline_format_disk(
                 p.completed_passes = completed_passes;
                 p.elapsed_secs = elapsed;
                 p.eta_secs = eta;
+                p.failed_tracks = failed_tracks.clone();
             }
 
             // Mechanical seek + settling ONLY on cylinder change (head_idx == 0), NEVER on H0 -> H1
@@ -6141,8 +6546,11 @@ fn execute_pauline_format_disk(
                 preencoded_map.get(&(cyl, head)),
                 head_idx == 0,
             );
-            if !ok && status.write_protect {
-                return false;
+            if !ok {
+                if status.write_protect {
+                    return false;
+                }
+                failed_tracks.push((cyl, head));
             }
 
             completed_passes += 1;
@@ -6151,6 +6559,7 @@ fn execute_pauline_format_disk(
                 p.current_head = head;
                 p.completed_passes = completed_passes;
                 p.elapsed_secs = start_time.elapsed().as_secs_f64();
+                p.failed_tracks = failed_tracks.clone();
             }
             let _ = tx_status.send(status.clone());
         }
@@ -6163,26 +6572,49 @@ fn execute_pauline_format_disk(
     thread::sleep(Duration::from_millis(PAULINE_FORMAT_STEP_SETTLE_MS));
 
     let elapsed = start_time.elapsed().as_secs_f64();
-    status.log_msg = format!(
-        "Pauline Hybrid Format COMPLETED! (Tracks {:02}..{:02}, {} tracks, {}, total {:.1}s)",
-        range.start,
-        range.end,
-        total_tracks,
-        head_sel.conf_label(),
-        elapsed
-    );
-    if let Some(ref mut p) = status.format_progress {
-        p.step = FormatStep::Completed;
-        p.current_track = 0;
-        p.current_head = 0;
-        p.completed_passes = total_passes;
-        p.verification_ok = true;
-        p.elapsed_secs = elapsed;
-        p.eta_secs = 0.0;
-        p.message = "Format Completed OK".to_string();
+    if failed_tracks.is_empty() {
+        status.log_msg = format!(
+            "Pauline Hybrid Format COMPLETED! (Tracks {:02}..{:02}, {} tracks, {}, total {:.1}s)",
+            range.start,
+            range.end,
+            total_tracks,
+            head_sel.conf_label(),
+            elapsed
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Completed;
+            p.current_track = 0;
+            p.current_head = 0;
+            p.completed_passes = total_passes;
+            p.verification_ok = true;
+            p.elapsed_secs = elapsed;
+            p.eta_secs = 0.0;
+            p.message = "Format Completed OK".to_string();
+        }
+        let _ = tx_status.send(status.clone());
+        true
+    } else {
+        let failed_list = format_failed_tracks_list(&failed_tracks);
+        status.log_msg = format!(
+            "Pauline Format Completed with Errors ({} failed: {}, total {:.1}s)",
+            failed_tracks.len(),
+            failed_list,
+            elapsed
+        );
+        if let Some(ref mut p) = status.format_progress {
+            p.step = FormatStep::Error;
+            p.current_track = 0;
+            p.current_head = 0;
+            p.completed_passes = total_passes;
+            p.verification_ok = false;
+            p.failed_tracks = failed_tracks;
+            p.elapsed_secs = elapsed;
+            p.eta_secs = 0.0;
+            p.message = format!("Completed with Errors: {}", failed_list);
+        }
+        let _ = tx_status.send(status.clone());
+        false
     }
-    let _ = tx_status.send(status.clone());
-    true
 }
 
 fn execute_pauline_erase_track_single(
@@ -6268,6 +6700,9 @@ fn execute_pauline_erase_track_single(
         total_passes: tot_passes,
         verification_ok: false,
         retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
         quality_pct: 100,
         crc_errors: 0,
         verified_sectors: 0,
@@ -6354,6 +6789,34 @@ fn execute_pauline_erase_track(
     let heads = head_sel.heads();
     let total_heads = heads.len() as u8;
     let total_passes = total_heads as u16;
+    status.head_select = head_sel;
+    status.head = heads.first().copied().unwrap_or(0);
+    status.format_progress = Some(FormatProgress {
+        current_track: target_track,
+        current_head: status.head,
+        total_tracks: 1,
+        total_heads,
+        step: FormatStep::Erasing,
+        completed_passes: 0,
+        total_passes,
+        verification_ok: false,
+        retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
+        quality_pct: 100,
+        crc_errors: 0,
+        verified_sectors: 0,
+        expected_sectors: 0,
+        elapsed_secs: 0.0,
+        eta_secs: 0.0,
+        message: format!(
+            "Pauline Erasing Track {:02} ({})...",
+            target_track,
+            head_sel.conf_label()
+        ),
+        start_time: Some(std::time::SystemTime::now()),
+    });
 
     if !status.motor_on {
         if let Err(e) = backend.motor_on() {
@@ -6451,6 +6914,8 @@ fn execute_pauline_erase_disk(
     let heads = head_sel.heads();
     let total_heads = heads.len() as u8;
     let total_passes = (total_tracks as u16) * (total_heads as u16);
+    status.head_select = head_sel;
+    status.head = heads.first().copied().unwrap_or(0);
 
     if !status.motor_on {
         if let Err(e) = backend.motor_on() {
@@ -6478,6 +6943,9 @@ fn execute_pauline_erase_disk(
         total_passes,
         verification_ok: false,
         retry_count: 0,
+        total_retries: 0,
+        failed_tracks: Vec::new(),
+        retry_events: Vec::new(),
         quality_pct: 100,
         crc_errors: 0,
         verified_sectors: 0,
@@ -9640,6 +10108,495 @@ mod tests {
 
         let cmd_set = HwCmd::SetPreset(PresetProfile::Pc525DdOnHd);
         assert_eq!(cmd_set, HwCmd::SetPreset(PresetProfile::Pc525DdOnHd));
+
+        // Verify explicit preset synchronization before format (e.g. HD -> 720K DD from Format modal)
+        let mut fmt_status = DriveStatus::default();
+        assert_eq!(fmt_status.preset, PresetProfile::Pc35Hd);
+        assert_eq!(fmt_status.bitrate, 500);
+        assert!(fmt_status.density);
+
+        apply_hw_preset_to_status(&mut fmt_status, PresetProfile::Pc35Dd);
+        assert_eq!(fmt_status.preset, PresetProfile::Pc35Dd);
+        assert_eq!(fmt_status.bitrate, 250);
+        assert!(!fmt_status.density);
+        assert_eq!(fmt_status.disk_format, PresetProfile::Pc35Dd.format_profile());
+        assert_eq!(fmt_status.step_mode, StepMode::Single);
+
+        let cmd_fmt = HwCmd::FormatDisk {
+            range: TrackRange::new(0, 79),
+            head_sel: HeadSelection::Both,
+            verify: true,
+            fs_mode: FsInitMode::OsReady,
+            preset: PresetProfile::Pc35Dd,
+        };
+        assert!(matches!(
+            cmd_fmt,
+            HwCmd::FormatDisk {
+                preset: PresetProfile::Pc35Dd,
+                fs_mode: FsInitMode::OsReady,
+                ..
+            }
+        ));
+    }
+
+    /// Minimal in-memory mock `SerialPort` for verifying exact Greaseweazle wire packets
+    /// (`CMD_HEAD`, `CMD_WRITE_FLUX`, `CMD_ERASE_FLUX`) during Format & Erase execution.
+    struct MockGwSerialPort {
+        read_queue: std::collections::VecDeque<u8>,
+        current_head: u8,
+        in_flux_stream: bool,
+        events: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, u8)>>>,
+    }
+
+    impl MockGwSerialPort {
+        fn new(events: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, u8)>>>) -> Self {
+            Self {
+                read_queue: std::collections::VecDeque::new(),
+                current_head: 0,
+                in_flux_stream: false,
+                events,
+            }
+        }
+    }
+
+    impl std::io::Read for MockGwSerialPort {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut n = 0;
+            while n < buf.len() {
+                if let Some(b) = self.read_queue.pop_front() {
+                    buf[n] = b;
+                    n += 1;
+                } else {
+                    break;
+                }
+            }
+            if n == 0 {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "empty mock queue"))
+            } else {
+                Ok(n)
+            }
+        }
+    }
+
+    impl std::io::Write for MockGwSerialPort {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.in_flux_stream {
+                if buf.last() == Some(&0x00) {
+                    self.in_flux_stream = false;
+                }
+                return Ok(buf.len());
+            }
+            if !buf.is_empty() {
+                let op = buf[0];
+                match op {
+                    CMD_HEAD if buf.len() >= 3 => {
+                        self.current_head = buf[2];
+                        self.events.lock().unwrap().push(("HEAD", self.current_head));
+                        self.read_queue.extend([CMD_HEAD, ACK_OKAY]);
+                    }
+                    CMD_WRITE_FLUX => {
+                        self.events.lock().unwrap().push(("WRITE", self.current_head));
+                        self.in_flux_stream = true;
+                        self.read_queue.extend([CMD_WRITE_FLUX, ACK_OKAY]);
+                    }
+                    CMD_ERASE_FLUX => {
+                        self.events.lock().unwrap().push(("ERASE", self.current_head));
+                        self.read_queue.extend([CMD_ERASE_FLUX, ACK_OKAY]);
+                    }
+                    CMD_GET_PIN => {
+                        // Return pin level 1 (negated / write-enabled for pin 28)
+                        self.read_queue.extend([CMD_GET_PIN, ACK_OKAY, 1]);
+                    }
+                    _ => {
+                        self.read_queue.extend([op, ACK_OKAY]);
+                    }
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl serialport::SerialPort for MockGwSerialPort {
+        fn name(&self) -> Option<String> { Some("MOCK_GW".to_string()) }
+        fn baud_rate(&self) -> serialport::Result<u32> { Ok(115200) }
+        fn data_bits(&self) -> serialport::Result<serialport::DataBits> { Ok(serialport::DataBits::Eight) }
+        fn flow_control(&self) -> serialport::Result<serialport::FlowControl> { Ok(serialport::FlowControl::None) }
+        fn parity(&self) -> serialport::Result<serialport::Parity> { Ok(serialport::Parity::None) }
+        fn stop_bits(&self) -> serialport::Result<serialport::StopBits> { Ok(serialport::StopBits::One) }
+        fn timeout(&self) -> Duration { Duration::from_millis(50) }
+        fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> { Ok(()) }
+        fn set_data_bits(&mut self, _: serialport::DataBits) -> serialport::Result<()> { Ok(()) }
+        fn set_flow_control(&mut self, _: serialport::FlowControl) -> serialport::Result<()> { Ok(()) }
+        fn set_parity(&mut self, _: serialport::Parity) -> serialport::Result<()> { Ok(()) }
+        fn set_stop_bits(&mut self, _: serialport::StopBits) -> serialport::Result<()> { Ok(()) }
+        fn set_timeout(&mut self, _: Duration) -> serialport::Result<()> { Ok(()) }
+        fn write_request_to_send(&mut self, _: bool) -> serialport::Result<()> { Ok(()) }
+        fn write_data_terminal_ready(&mut self, _: bool) -> serialport::Result<()> { Ok(()) }
+        fn read_clear_to_send(&mut self) -> serialport::Result<bool> { Ok(false) }
+        fn read_data_set_ready(&mut self) -> serialport::Result<bool> { Ok(false) }
+        fn read_ring_indicator(&mut self) -> serialport::Result<bool> { Ok(false) }
+        fn read_carrier_detect(&mut self) -> serialport::Result<bool> { Ok(false) }
+        fn bytes_to_read(&self) -> serialport::Result<u32> { Ok(self.read_queue.len() as u32) }
+        fn bytes_to_write(&self) -> serialport::Result<u32> { Ok(0) }
+        fn clear(&self, _: serialport::ClearBuffer) -> serialport::Result<()> { Ok(()) }
+        fn try_clone(&self) -> serialport::Result<Box<dyn serialport::SerialPort>> {
+            Err(serialport::Error::new(serialport::ErrorKind::Unknown, "not cloneable"))
+        }
+        fn set_break(&self) -> serialport::Result<()> { Ok(()) }
+        fn clear_break(&self) -> serialport::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn test_gw_format_and_erase_explicit_head_selection() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut port: Box<dyn serialport::SerialPort> = Box::new(MockGwSerialPort::new(events.clone()));
+        let (_tx_cmd, rx_cmd) = crossbeam_channel::unbounded::<HwCmd>();
+        let (tx_status, _rx_status) = crossbeam_channel::unbounded::<DriveStatus>();
+
+        let mut status = DriveStatus {
+            motor_on: true,
+            head_select: HeadSelection::Head0,
+            head: 0,
+            preset: PresetProfile::Pc35Hd,
+            ..Default::default()
+        };
+
+        // 1. FormatTrack with Head1 alone
+        handle_command(
+            &mut port,
+            &mut status,
+            HwCmd::FormatTrack {
+                track: 3,
+                head_sel: HeadSelection::Head1,
+                verify: false,
+                fs_mode: FsInitMode::Blank,
+                preset: PresetProfile::Pc35Hd,
+            },
+            &rx_cmd,
+            &tx_status,
+        );
+        assert_eq!(status.head_select, HeadSelection::Head1);
+        assert_eq!(status.head, 1);
+        assert_eq!(*events.lock().unwrap(), vec![("HEAD", 1), ("WRITE", 1)]);
+
+        // 2. FormatDisk (2 tracks) with Head1 alone
+        events.lock().unwrap().clear();
+        handle_command(
+            &mut port,
+            &mut status,
+            HwCmd::FormatDisk {
+                range: TrackRange::new(0, 1),
+                head_sel: HeadSelection::Head1,
+                verify: false,
+                fs_mode: FsInitMode::Blank,
+                preset: PresetProfile::Pc35Hd,
+            },
+            &rx_cmd,
+            &tx_status,
+        );
+        assert_eq!(status.head_select, HeadSelection::Head1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![("HEAD", 1), ("WRITE", 1), ("HEAD", 1), ("WRITE", 1)]
+        );
+
+        // 3. EraseTrack with Both (0+1)
+        events.lock().unwrap().clear();
+        handle_command(
+            &mut port,
+            &mut status,
+            HwCmd::EraseTrack {
+                track: 2,
+                head_sel: HeadSelection::Both,
+            },
+            &rx_cmd,
+            &tx_status,
+        );
+        assert_eq!(status.head_select, HeadSelection::Both);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![("HEAD", 0), ("ERASE", 0), ("HEAD", 1), ("ERASE", 1)]
+        );
+
+        // 4. EraseDisk (1 track) with Head1 alone
+        events.lock().unwrap().clear();
+        handle_command(
+            &mut port,
+            &mut status,
+            HwCmd::EraseDisk {
+                range: TrackRange::new(4, 4),
+                head_sel: HeadSelection::Head1,
+            },
+            &rx_cmd,
+            &tx_status,
+        );
+        assert_eq!(status.head_select, HeadSelection::Head1);
+        assert_eq!(*events.lock().unwrap(), vec![("HEAD", 1), ("ERASE", 1)]);
+    }
+
+    #[test]
+    fn test_pauline_format_and_erase_explicit_head_selection() {
+        use crate::backend::pauline::{
+            CMD_LOCK_HW, CMD_SEEK, CMD_SELECT_DRIVE, CMD_UNLOCK_HW, CMD_WRITE_FLUX,
+            CMD_WRITE_FLUX_CHUNK, PAULINE_MAGIC, PAULINE_PROTO_VERSION, STATUS_OK, UDP_HEADER_LEN,
+            UDP_RESPONSE_LEN, UDP_WRITE_RESP_LEN, WRITE_FLAG_DC_ERASE, WRITE_FLAG_HAS_HEAD,
+            WRITE_FLAG_HEAD1,
+        };
+        use std::net::UdpSocket;
+
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind mock pauline udp");
+        let addr = server.local_addr().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(bool, u8, u8)>::new()));
+        let recorded_srv = recorded.clone();
+
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut current_side: u8 = 0;
+
+            loop {
+                let (n, peer) = server.recv_from(&mut buf).expect("recv");
+                assert!(n >= UDP_HEADER_LEN);
+                let seq = u16::from_le_bytes([buf[4], buf[5]]);
+                let op = buf[6];
+
+                match op {
+                    CMD_SELECT_DRIVE => {
+                        // payload: [drive, side, bus_mode, step_delay_lo, step_delay_hi]
+                        current_side = buf[8];
+                        let mut reply = Vec::with_capacity(UDP_RESPONSE_LEN);
+                        reply.extend_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply.extend_from_slice(&seq.to_le_bytes());
+                        reply.push(op);
+                        reply.push(STATUS_OK);
+                        reply.push(0);
+                        server.send_to(&reply, peer).expect("send select_drive reply");
+                    }
+                    CMD_LOCK_HW | CMD_UNLOCK_HW | CMD_SEEK | CMD_WRITE_FLUX_CHUNK => {
+                        let mut reply = Vec::with_capacity(UDP_RESPONSE_LEN);
+                        reply.extend_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply.extend_from_slice(&seq.to_le_bytes());
+                        reply.push(op);
+                        reply.push(STATUS_OK);
+                        reply.push(if op == CMD_LOCK_HW { PAULINE_PROTO_VERSION } else { 0 });
+                        server.send_to(&reply, peer).expect("send ctrl reply");
+                        if op == CMD_UNLOCK_HW {
+                            break;
+                        }
+                    }
+                    CMD_WRITE_FLUX => {
+                        let flags = buf[15];
+                        let is_erase = (flags & WRITE_FLAG_DC_ERASE) != 0;
+                        recorded_srv
+                            .lock()
+                            .unwrap()
+                            .push((is_erase, current_side, flags));
+
+                        let mut reply = [0u8; UDP_WRITE_RESP_LEN];
+                        reply[0..4].copy_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply[4..6].copy_from_slice(&seq.to_le_bytes());
+                        reply[6] = CMD_WRITE_FLUX;
+                        reply[7] = STATUS_OK;
+                        reply[8..12].copy_from_slice(&1000u32.to_le_bytes());
+                        reply[12..16].copy_from_slice(&200_000u32.to_le_bytes());
+                        server.send_to(&reply, peer).expect("send write reply");
+                    }
+                    _ => {
+                        let mut reply = Vec::with_capacity(UDP_RESPONSE_LEN);
+                        reply.extend_from_slice(&PAULINE_MAGIC.to_le_bytes());
+                        reply.extend_from_slice(&seq.to_le_bytes());
+                        reply.push(op);
+                        reply.push(STATUS_OK);
+                        reply.push(0);
+                        server.send_to(&reply, peer).expect("send default reply");
+                    }
+                }
+            }
+        });
+
+        let mut backend = PaulineBackend::connect(&addr.to_string()).expect("connect mock pauline");
+        let (_tx_cmd, rx_cmd) = crossbeam_channel::unbounded::<HwCmd>();
+        let (tx_status, _rx_status) = crossbeam_channel::unbounded::<DriveStatus>();
+
+        let mut status = DriveStatus {
+            motor_on: true,
+            head_select: HeadSelection::Head0,
+            head: 0,
+            preset: PresetProfile::Pc35Hd,
+            ..Default::default()
+        };
+
+        // 1. FormatTrack with Head1 alone
+        handle_pauline_command(
+            &mut backend,
+            &mut status,
+            HwCmd::FormatTrack {
+                track: 1,
+                head_sel: HeadSelection::Head1,
+                verify: false,
+                fs_mode: FsInitMode::Blank,
+                preset: PresetProfile::Pc35Hd,
+            },
+            &rx_cmd,
+            &tx_status,
+        );
+        assert_eq!(status.head_select, HeadSelection::Head1);
+        assert_eq!(status.head, 1);
+
+        // 2. FormatDisk (1 track) with Head1 alone
+        handle_pauline_command(
+            &mut backend,
+            &mut status,
+            HwCmd::FormatDisk {
+                range: TrackRange::new(2, 2),
+                head_sel: HeadSelection::Head1,
+                verify: false,
+                fs_mode: FsInitMode::Blank,
+                preset: PresetProfile::Pc35Hd,
+            },
+            &rx_cmd,
+            &tx_status,
+        );
+        assert_eq!(status.head_select, HeadSelection::Head1);
+
+        // 3. EraseTrack with Both (0+1)
+        handle_pauline_command(
+            &mut backend,
+            &mut status,
+            HwCmd::EraseTrack {
+                track: 3,
+                head_sel: HeadSelection::Both,
+            },
+            &rx_cmd,
+            &tx_status,
+        );
+        assert_eq!(status.head_select, HeadSelection::Both);
+
+        // 4. EraseDisk (1 track) with Head1 alone
+        handle_pauline_command(
+            &mut backend,
+            &mut status,
+            HwCmd::EraseDisk {
+                range: TrackRange::new(4, 4),
+                head_sel: HeadSelection::Head1,
+            },
+            &rx_cmd,
+            &tx_status,
+        );
+        assert_eq!(status.head_select, HeadSelection::Head1);
+
+        // 5. EraseDisk (1 track) with Both (0+1)
+        handle_pauline_command(
+            &mut backend,
+            &mut status,
+            HwCmd::EraseDisk {
+                range: TrackRange::new(5, 5),
+                head_sel: HeadSelection::Both,
+            },
+            &rx_cmd,
+            &tx_status,
+        );
+        assert_eq!(status.head_select, HeadSelection::Both);
+
+        backend.shutdown();
+        handle.join().expect("mock pauline server finished");
+
+        let ops = recorded.lock().unwrap().clone();
+        assert_eq!(
+            ops,
+            vec![
+                // FormatTrack Head1
+                (false, 1, WRITE_FLAG_HAS_HEAD | WRITE_FLAG_HEAD1),
+                // FormatDisk (T2..=2) Head1
+                (false, 1, WRITE_FLAG_HAS_HEAD | WRITE_FLAG_HEAD1),
+                // EraseTrack Both (H0 then H1)
+                (true, 0, WRITE_FLAG_DC_ERASE | WRITE_FLAG_HAS_HEAD),
+                (true, 1, WRITE_FLAG_DC_ERASE | WRITE_FLAG_HAS_HEAD | WRITE_FLAG_HEAD1),
+                // EraseDisk (T4..=4) Head1
+                (true, 1, WRITE_FLAG_DC_ERASE | WRITE_FLAG_HAS_HEAD | WRITE_FLAG_HEAD1),
+                // EraseDisk (T5..=5) Both (H0 then H1)
+                (true, 0, WRITE_FLAG_DC_ERASE | WRITE_FLAG_HAS_HEAD),
+                (true, 1, WRITE_FLAG_DC_ERASE | WRITE_FLAG_HAS_HEAD | WRITE_FLAG_HEAD1),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_strict_chrn_verification_pc35dd_pc35hd_amiga_cpc() {
+        let make_valid_sectors = |preset: PresetProfile, cyl: u8, head: u8| -> Vec<DecodedSector> {
+            preset
+                .expected_sector_ids()
+                .into_iter()
+                .map(|r| DecodedSector::new(cyl, head, r, 2, true))
+                .collect()
+        };
+
+        // 1. Pc35Dd (1..=9): valid track passes
+        let dd_valid = make_valid_sectors(PresetProfile::Pc35Dd, 12, 1);
+        let res_dd = verify_track_chrn_strict(PresetProfile::Pc35Dd, 12, 1, &dd_valid);
+        assert!(res_dd.passed);
+        assert_eq!(res_dd.valid_sectors, 9);
+        assert_eq!(res_dd.expected_sectors, 9);
+        assert_eq!(res_dd.crc_errors, 0);
+
+        // 1b. Pc35Dd: blank 0/9 track MUST be rejected
+        let res_blank = verify_track_chrn_strict(PresetProfile::Pc35Dd, 12, 1, &[]);
+        assert!(!res_blank.passed);
+        assert_eq!(res_blank.valid_sectors, 0);
+        assert_eq!(res_blank.expected_sectors, 9);
+        assert_eq!(res_blank.missing_ids.len(), 9);
+
+        // 1c. Pc35Dd: wrong cylinder C (head-step defect reading neighbor cylinder 11) MUST be rejected
+        let dd_wrong_cyl = make_valid_sectors(PresetProfile::Pc35Dd, 11, 1);
+        let res_cyl = verify_track_chrn_strict(PresetProfile::Pc35Dd, 12, 1, &dd_wrong_cyl);
+        assert!(!res_cyl.passed);
+        assert_eq!(res_cyl.cyl_mismatches, 9);
+        assert_eq!(res_cyl.valid_sectors, 0);
+
+        // 1d. Pc35Dd: wrong head H or wrong size code N != 2 or missing sector MUST be rejected
+        let mut dd_wrong_head = make_valid_sectors(PresetProfile::Pc35Dd, 12, 1);
+        dd_wrong_head[4].head = 0;
+        assert!(!verify_track_chrn_strict(PresetProfile::Pc35Dd, 12, 1, &dd_wrong_head).passed);
+
+        let mut dd_wrong_size = make_valid_sectors(PresetProfile::Pc35Dd, 12, 1);
+        dd_wrong_size[2].size_code = 3; // 1024B instead of 512B
+        assert!(!verify_track_chrn_strict(PresetProfile::Pc35Dd, 12, 1, &dd_wrong_size).passed);
+
+        let mut dd_missing = make_valid_sectors(PresetProfile::Pc35Dd, 12, 1);
+        dd_missing.pop();
+        let res_miss = verify_track_chrn_strict(PresetProfile::Pc35Dd, 12, 1, &dd_missing);
+        assert!(!res_miss.passed);
+        assert_eq!(res_miss.missing_ids, vec![9]);
+
+        // 2. Pc35Hd (1..=18)
+        let hd_valid = make_valid_sectors(PresetProfile::Pc35Hd, 40, 0);
+        let res_hd = verify_track_chrn_strict(PresetProfile::Pc35Hd, 40, 0, &hd_valid);
+        assert!(res_hd.passed);
+        assert_eq!(res_hd.valid_sectors, 18);
+        assert_eq!(res_hd.expected_sectors, 18);
+        // 9 DD sectors must NOT pass Pc35Hd verification
+        assert!(!verify_track_chrn_strict(PresetProfile::Pc35Hd, 40, 0, &make_valid_sectors(PresetProfile::Pc35Dd, 40, 0)).passed);
+
+        // 3. Amiga35Dd (0..=10)
+        let amiga_valid = make_valid_sectors(PresetProfile::Amiga35Dd, 40, 0);
+        let res_amiga = verify_track_chrn_strict(PresetProfile::Amiga35Dd, 40, 0, &amiga_valid);
+        assert!(res_amiga.passed);
+        assert_eq!(res_amiga.valid_sectors, 11);
+        assert_eq!(res_amiga.expected_sectors, 11);
+
+        // 4. Cpc30Data (0xC1..=0xC9)
+        let cpc_valid = make_valid_sectors(PresetProfile::Cpc30Data, 0, 0);
+        let res_cpc = verify_track_chrn_strict(PresetProfile::Cpc30Data, 0, 0, &cpc_valid);
+        assert!(res_cpc.passed);
+        assert_eq!(res_cpc.valid_sectors, 9);
+        assert_eq!(res_cpc.expected_sectors, 9);
+        // Standard PC 1..=9 IDs must NOT pass Cpc30Data verification
+        assert!(!verify_track_chrn_strict(PresetProfile::Cpc30Data, 0, 0, &make_valid_sectors(PresetProfile::Pc35Dd, 0, 0)).passed);
     }
 }
 

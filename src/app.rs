@@ -402,7 +402,7 @@ impl App {
             show_help: false,
             show_format_modal: false,
             format_verify: true,
-            format_fs_mode: FsInitMode::Blank,
+            format_fs_mode: FsInitMode::OsReady,
             format_target_tracks: default_tracks,
             format_range: default_range,
             show_erase_modal: false,
@@ -676,6 +676,7 @@ impl App {
             if !self.format_range.is_valid(self.max_format_tracks()) {
                 self.format_range = self.default_track_range();
             }
+            self.set_head_selection(self.preset.default_head_selection());
         }
     }
 
@@ -689,6 +690,7 @@ impl App {
             if !self.erase_range.is_valid(self.max_erase_tracks()) {
                 self.erase_range = self.default_track_range();
             }
+            self.set_head_selection(self.preset.default_head_selection());
         }
     }
 
@@ -720,13 +722,38 @@ impl App {
         }
 
         self.motor_on = status.motor_on;
-        self.disk_format = status.disk_format;
-        self.bus_type = status.bus_type;
-        self.step_mode = status.step_mode;
-        self.preset = status.preset;
-        self.status = status;
-        self.drive_unit = self.status.drive_unit;
-        self.head_selection = self.status.head_select;
+        let modal_config_active =
+            self.show_format_modal || self.show_erase_modal || self.show_range_modal.is_some();
+        let format_launch_pending =
+            self.status.mode == DisplayMode::Format && status.mode != DisplayMode::Format;
+        if modal_config_active || format_launch_pending {
+            // Preserve user-selected preset, bus, unit, geometry & head selection while configuring
+            // Format/Erase/Range modal or while waiting for the Format worker to acknowledge launch,
+            // so stale in-flight HW status packets cannot revert them.
+            self.status = status;
+            self.status.preset = self.preset;
+            self.status.disk_format = self.disk_format;
+            self.status.step_mode = self.step_mode;
+            self.status.bus_type = self.bus_type;
+            self.status.drive_unit = self.drive_unit;
+            self.status.unit_id = self.drive_unit;
+            self.status.bitrate = self.preset.target_data_rate();
+            self.status.density = self.status.bitrate == 500;
+            self.status.head_select = self.head_selection;
+            self.status.head = match self.head_selection {
+                HeadSelection::Head0 => 0,
+                HeadSelection::Head1 => 1,
+                HeadSelection::Both => 0,
+            };
+        } else {
+            self.bus_type = status.bus_type;
+            self.disk_format = status.disk_format;
+            self.step_mode = status.step_mode;
+            self.preset = status.preset;
+            self.status = status;
+            self.head_selection = self.status.head_select;
+            self.drive_unit = self.status.drive_unit;
+        }
         self.view_mode = if self.status.verbose_mode {
             ViewMode::Verbose
         } else {
@@ -746,14 +773,19 @@ impl App {
         self.view_mode == ViewMode::Verbose
     }
 
-    pub fn toggle_head(&mut self) {
-        self.head_selection = self.head_selection.toggle_next();
-        self.status.head_select = self.head_selection;
-        self.status.head = match self.head_selection {
+    pub fn set_head_selection(&mut self, head_sel: HeadSelection) {
+        self.head_selection = head_sel;
+        self.status.head_select = head_sel;
+        self.status.head = match head_sel {
             HeadSelection::Head0 => 0,
             HeadSelection::Head1 => 1,
             HeadSelection::Both => 0,
         };
+    }
+
+    pub fn toggle_head(&mut self) {
+        let next = self.head_selection.toggle_next();
+        self.set_head_selection(next);
     }
 
     pub fn toggle_drive_unit(&mut self) {
@@ -866,6 +898,9 @@ impl App {
         self.erase_target_tracks = self.default_erase_tracks();
         self.format_range = self.default_track_range();
         self.erase_range = self.default_track_range();
+        if self.show_format_modal || self.show_erase_modal {
+            self.set_head_selection(preset.default_head_selection());
+        }
     }
 
     pub fn cycle_preset(&mut self) {
@@ -922,13 +957,19 @@ impl App {
             }
             Action::OpenFormatModal => {
                 self.show_format_modal = true;
+                self.pending_confirmation = None;
                 if self.format_target_tracks == 0 || self.format_target_tracks > self.max_format_tracks() {
                     self.format_target_tracks = self.default_format_tracks();
                 }
+                if !self.format_range.is_valid(self.max_format_tracks()) {
+                    self.format_range = self.default_track_range();
+                }
+                self.set_head_selection(self.preset.default_head_selection());
             }
             Action::CloseFormatModal => self.show_format_modal = false,
-            Action::FormatTrack { .. } | Action::FormatDisk { .. } => {
+            Action::FormatTrack { head_sel, .. } | Action::FormatDisk { head_sel, .. } => {
                 self.show_format_modal = false;
+                self.set_head_selection(head_sel);
                 self.motor_on = true;
                 self.status.motor_on = true;
                 self.status.mode = DisplayMode::Format;
@@ -936,13 +977,19 @@ impl App {
             }
             Action::OpenEraseModal => {
                 self.show_erase_modal = true;
+                self.pending_confirmation = None;
                 if self.erase_target_tracks == 0 || self.erase_target_tracks > self.max_erase_tracks() {
                     self.erase_target_tracks = self.default_erase_tracks();
                 }
+                if !self.erase_range.is_valid(self.max_erase_tracks()) {
+                    self.erase_range = self.default_track_range();
+                }
+                self.set_head_selection(self.preset.default_head_selection());
             }
             Action::CloseEraseModal => self.show_erase_modal = false,
-            Action::EraseTrack { .. } | Action::EraseDisk { .. } => {
+            Action::EraseTrack { head_sel, .. } | Action::EraseDisk { head_sel, .. } => {
                 self.show_erase_modal = false;
+                self.set_head_selection(head_sel);
                 self.motor_on = true;
                 self.status.motor_on = true;
                 self.status.mode = DisplayMode::Erase;
@@ -1784,6 +1831,168 @@ mod tests {
         assert_eq!(app.erase_range, TrackRange::new(0, 39));
         assert!(app.set_format_range(0, 41));
         assert!(!app.set_format_range(0, 42)); // max 42
+    }
+
+    #[test]
+    fn test_modal_open_and_preset_change_default_head_selection() {
+        let dual_presets = [
+            PresetProfile::Pc35Hd,
+            PresetProfile::Pc35Dd,
+            PresetProfile::Pc525Hd,
+            PresetProfile::Pc525DdOnHd,
+            PresetProfile::Pc525Dd,
+            PresetProfile::Amiga35Dd,
+            PresetProfile::Atari35Dd,
+        ];
+
+        // Opening Format (F) or Erase (E) modal initializes Both for all 3.5"/5.25" presets
+        for preset in dual_presets {
+            let mut app = App::with_full_preset_config(0, BusType::IbmPc, StepMode::Single, preset);
+            app.set_head_selection(HeadSelection::Head0);
+            app.handle_action(Action::OpenFormatModal);
+            assert_eq!(app.head_selection, HeadSelection::Both);
+            assert_eq!(app.status.head_select, HeadSelection::Both);
+            app.handle_action(Action::CloseFormatModal);
+
+            app.set_head_selection(HeadSelection::Head1);
+            app.handle_action(Action::OpenEraseModal);
+            assert_eq!(app.head_selection, HeadSelection::Both);
+            assert_eq!(app.status.head_select, HeadSelection::Both);
+            app.handle_action(Action::CloseEraseModal);
+        }
+
+        // Opening Format (F) or Erase (E) modal initializes Head0 for 3" (Amstrad/Spectrum)
+        let mut app_3in = App::with_full_preset_config(
+            0,
+            BusType::Shugart,
+            StepMode::Single,
+            PresetProfile::Cpc30Data,
+        );
+        app_3in.set_head_selection(HeadSelection::Both);
+        app_3in.handle_action(Action::OpenFormatModal);
+        assert_eq!(app_3in.head_selection, HeadSelection::Head0);
+        assert_eq!(app_3in.status.head_select, HeadSelection::Head0);
+        app_3in.handle_action(Action::CloseFormatModal);
+
+        app_3in.set_head_selection(HeadSelection::Head1);
+        app_3in.handle_action(Action::OpenEraseModal);
+        assert_eq!(app_3in.head_selection, HeadSelection::Head0);
+        assert_eq!(app_3in.status.head_select, HeadSelection::Head0);
+
+        // Changing profile (P) inside Format/Erase modal updates head to profile default
+        app_3in.handle_action(Action::CyclePreset); // Cpc30Data -> Pc35Hd
+        assert_eq!(app_3in.preset, PresetProfile::Pc35Hd);
+        assert_eq!(app_3in.head_selection, HeadSelection::Both);
+
+        // Force Head1 manually, then switch to 3" CPC -> resets to Head0
+        app_3in.toggle_head(); // Both -> Head0
+        app_3in.toggle_head(); // Head0 -> Head1
+        assert_eq!(app_3in.head_selection, HeadSelection::Head1);
+        app_3in.handle_action(Action::SetPreset(PresetProfile::Cpc30Data));
+        assert_eq!(app_3in.head_selection, HeadSelection::Head0);
+        assert_eq!(app_3in.status.head_select, HeadSelection::Head0);
+        assert_eq!(app_3in.status.head, 0);
+
+        // Switch back to 5.25" DD -> resets to Both
+        app_3in.handle_action(Action::SetPreset(PresetProfile::Pc525Dd));
+        assert_eq!(app_3in.head_selection, HeadSelection::Both);
+        assert_eq!(app_3in.status.head_select, HeadSelection::Both);
+    }
+
+    #[test]
+    fn test_modal_manual_head_override_strict_priority_over_async_hw_status() {
+        let mut app = App::with_full_preset_config(
+            0,
+            BusType::IbmPc,
+            StepMode::Single,
+            PresetProfile::Pc35Hd,
+        );
+
+        // 1. Format modal: default Both -> press H to Head0 -> H to Head1
+        app.handle_action(Action::OpenFormatModal);
+        assert_eq!(app.head_selection, HeadSelection::Both);
+
+        app.toggle_head();
+        assert_eq!(app.head_selection, HeadSelection::Head0);
+        // Stale async HW status reporting Both must NOT overwrite manual Head0
+        app.handle_hw_message(DriveStatus {
+            head_select: HeadSelection::Both,
+            head: 0,
+            preset: PresetProfile::Pc35Hd,
+            ..Default::default()
+        });
+        assert_eq!(app.head_selection, HeadSelection::Head0);
+        assert_eq!(app.status.head_select, HeadSelection::Head0);
+        assert_eq!(app.status.head, 0);
+
+        app.toggle_head();
+        assert_eq!(app.head_selection, HeadSelection::Head1);
+        // Stale async HW status reporting Head0 must NOT overwrite manual Head1
+        app.handle_hw_message(DriveStatus {
+            head_select: HeadSelection::Head0,
+            head: 0,
+            preset: PresetProfile::Pc35Hd,
+            ..Default::default()
+        });
+        assert_eq!(app.head_selection, HeadSelection::Head1);
+        assert_eq!(app.status.head_select, HeadSelection::Head1);
+        assert_eq!(app.status.head, 1);
+
+        // 2. Range sub-modal opened from Format modal must also protect manual head choice
+        app.open_range_modal(RangeModalKind::Format);
+        assert_eq!(app.head_selection, HeadSelection::Head1);
+        app.handle_hw_message(DriveStatus {
+            head_select: HeadSelection::Head0,
+            head: 0,
+            preset: PresetProfile::Pc35Hd,
+            ..Default::default()
+        });
+        assert_eq!(app.head_selection, HeadSelection::Head1);
+        assert_eq!(app.status.head_select, HeadSelection::Head1);
+        assert_eq!(app.status.head, 1);
+        app.close_range_modal(true);
+        assert!(app.show_format_modal);
+        assert_eq!(app.head_selection, HeadSelection::Head1);
+        app.handle_action(Action::CloseFormatModal);
+
+        // 3. Erase modal on 3" CPC: default Head0 -> press H to Head1 -> H to Both
+        app.apply_preset(PresetProfile::Cpc30Data);
+        app.handle_action(Action::OpenEraseModal);
+        assert_eq!(app.head_selection, HeadSelection::Head0);
+
+        app.toggle_head(); // Head0 -> Head1
+        assert_eq!(app.head_selection, HeadSelection::Head1);
+        app.handle_hw_message(DriveStatus {
+            head_select: HeadSelection::Head0,
+            head: 0,
+            preset: PresetProfile::Cpc30Data,
+            ..Default::default()
+        });
+        assert_eq!(app.head_selection, HeadSelection::Head1);
+        assert_eq!(app.status.head_select, HeadSelection::Head1);
+        assert_eq!(app.status.head, 1);
+
+        app.toggle_head(); // Head1 -> Both
+        assert_eq!(app.head_selection, HeadSelection::Both);
+        app.handle_hw_message(DriveStatus {
+            head_select: HeadSelection::Head0,
+            head: 0,
+            preset: PresetProfile::Cpc30Data,
+            ..Default::default()
+        });
+        assert_eq!(app.head_selection, HeadSelection::Both);
+        assert_eq!(app.status.head_select, HeadSelection::Both);
+
+        // 4. After closing modal, normal HW sync resumes
+        app.handle_action(Action::CloseEraseModal);
+        app.handle_hw_message(DriveStatus {
+            head_select: HeadSelection::Head0,
+            head: 0,
+            preset: PresetProfile::Cpc30Data,
+            ..Default::default()
+        });
+        assert_eq!(app.head_selection, HeadSelection::Head0);
+        assert_eq!(app.status.head_select, HeadSelection::Head0);
     }
 }
 

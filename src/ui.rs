@@ -1838,6 +1838,29 @@ pub fn build_progress_bar_string(pct: f32, width: usize) -> String {
     )
 }
 
+/// Formats retry events into an ultra-compact single-line summary, truncating beyond 3 entries
+/// with `, +N more`:
+/// `T35 H0 (Blank 0/9 -> R1 OK), T62 H1 (CHRN -> R2 TRK00 OK)`
+pub fn format_retry_events_line(events: &[crate::hw::RetryEvent]) -> String {
+    let mut parts: Vec<String> = events
+        .iter()
+        .take(3)
+        .map(|ev| {
+            let outcome = match ev.recovered_attempt {
+                Some(2) => "R1 OK".to_string(),
+                Some(3) => "R2 TRK00 OK".to_string(),
+                Some(n) => format!("R{} OK", n.saturating_sub(1)),
+                None => "FAIL".to_string(),
+            };
+            format!("T{:02} H{} ({} -> {})", ev.cyl, ev.head, ev.reason, outcome)
+        })
+        .collect();
+    if events.len() > 3 {
+        parts.push(format!("+{} more", events.len() - 3));
+    }
+    parts.join(", ")
+}
+
 /// Builds real-time formatted lines for the right panel when low-level formatting or erasing is active
 pub fn build_format_progress_lines(status: &crate::hw::DriveStatus) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
@@ -1930,10 +1953,17 @@ pub fn build_format_progress_lines(status: &crate::hw::DriveStatus) -> Vec<Line<
             lines.push(Line::from(vec![
                 Span::styled("Verification   : ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!("Sectors: {}/{} | CRC Errors: {} | Quality: {}%", prog.verified_sectors, prog.expected_sectors, prog.crc_errors, prog.quality_pct),
+                    format!(
+                        "Sectors: {}/{} | CRC Errors: {} | Retries: {} | Quality: {}%",
+                        prog.verified_sectors,
+                        prog.expected_sectors,
+                        prog.crc_errors,
+                        prog.total_retries,
+                        prog.quality_pct
+                    ),
                     if prog.verification_ok {
                         Style::default().fg(Color::LightGreen)
-                    } else if prog.crc_errors > 0 {
+                    } else if prog.crc_errors > 0 || prog.step == crate::hw::FormatStep::Error {
                         Style::default().fg(Color::LightRed)
                     } else {
                         Style::default().fg(Color::White)
@@ -1956,6 +1986,26 @@ pub fn build_format_progress_lines(status: &crate::hw::DriveStatus) -> Vec<Line<
                 Span::styled(" | Total Duration: ", Style::default().fg(Color::DarkGray)),
                 Span::styled(total_duration_str, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             ]));
+        } else if prog.step == crate::hw::FormatStep::Error {
+            let total_secs = prog.elapsed_secs.max(0.0) as u64;
+            let dur_h = total_secs / 3600;
+            let dur_m = (total_secs % 3600) / 60;
+            let dur_s = total_secs % 60;
+            let total_duration_str = format!("{:02}:{:02}:{:02}", dur_h, dur_m, dur_s);
+
+            lines.push(Line::from(vec![
+                Span::styled("Timing Stats   : ", Style::default().fg(Color::DarkGray)),
+                Span::styled("Completed with Errors", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+                Span::styled(" | Total Duration: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(total_duration_str, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            ]));
+            if !prog.failed_tracks.is_empty() {
+                let failed_str = crate::hw::format_failed_tracks_list(&prog.failed_tracks);
+                lines.push(Line::from(vec![
+                    Span::styled("Failed Tracks  : ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(failed_str, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+                ]));
+            }
         } else {
             let now_sys = std::time::SystemTime::now();
             let start_sys = prog.start_time.unwrap_or_else(|| {
@@ -1983,6 +2033,22 @@ pub fn build_format_progress_lines(status: &crate::hw::DriveStatus) -> Vec<Line<
             Span::styled("Message        : ", Style::default().fg(Color::DarkGray)),
             Span::styled(prog.message.clone(), Style::default().fg(Color::LightCyan)),
         ]));
+        if !is_erase
+            && matches!(
+                prog.step,
+                crate::hw::FormatStep::Completed | crate::hw::FormatStep::Error
+            )
+            && prog.total_retries > 0
+            && !prog.retry_events.is_empty()
+        {
+            lines.push(Line::from(vec![
+                Span::styled("Retry Log       : ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format_retry_events_line(&prog.retry_events),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]));
+        }
     } else {
         lines.push(Line::from(Span::styled("Initializing engine...", Style::default().fg(Color::DarkGray))));
     }

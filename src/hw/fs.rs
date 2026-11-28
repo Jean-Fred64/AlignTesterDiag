@@ -14,9 +14,9 @@ use crate::hw::protocol::PresetProfile;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FsInitMode {
     /// Raw unformatted sectors filled with standard byte `0xE5`
-    #[default]
     Blank,
     /// OS-ready initialization with valid boot sector, file allocation structures, and root directory
+    #[default]
     OsReady,
 }
 
@@ -837,6 +837,86 @@ mod tests {
         generate_sector_payload(PresetProfile::Pc525Dd, 0, 0, 6, FsInitMode::OsReady, &mut buf_360k);
         assert_eq!(&buf_360k[0..11], b"360K       ");
         assert_eq!(buf_360k[11], 0x08);
+    }
+
+    #[test]
+    fn test_fat12_720k_track0_full_h0_and_h1_validation() {
+        // Complete MS-DOS 6.22 FAT12 3.5" DD (720 KB) Track 0 validation across Head 0 and Head 1:
+        //   T00 H0 S1      (LBA 0)      : Boot Sector (BPB + x86 stub + 0x55 0xAA)
+        //   T00 H0 S2..S4  (LBA 1..3)   : FAT1 (S2 starts with F9 FF FF, rest 0x00)
+        //   T00 H0 S5..S7  (LBA 4..6)   : FAT2 (S5 starts with F9 FF FF, rest 0x00, exact mirror of FAT1)
+        //   T00 H0 S8..S9  (LBA 7..8)   : Root Directory part 1 (S8 has Volume Label, S9 all 0x00)
+        //   T00 H1 S1..S5  (LBA 9..13)  : Root Directory part 2 (overflow on Head 1, all 0x00)
+        //   T00 H1 S6..S9  (LBA 14..17) : Data sectors (all 0x00 in OsReady mode)
+
+        // 1. Boot sector (T00 H0 S1)
+        let mut boot = [0xAAu8; 512];
+        generate_sector_payload(PresetProfile::Pc35Dd, 0, 0, 1, FsInitMode::OsReady, &mut boot);
+        assert_eq!(&boot[0x00..=0x02], &[0xEB, 0x3C, 0x90]);
+        assert_eq!(&boot[0x03..=0x0A], b"MSDOS5.0");
+        assert_eq!(u16::from_le_bytes([boot[0x0B], boot[0x0C]]), 512, "bytes_per_sector");
+        assert_eq!(boot[0x0D], 2, "sectors_per_cluster");
+        assert_eq!(u16::from_le_bytes([boot[0x0E], boot[0x0F]]), 1, "reserved_sectors");
+        assert_eq!(boot[0x10], 2, "num_fats");
+        assert_eq!(u16::from_le_bytes([boot[0x11], boot[0x12]]), 112, "root_entries");
+        assert_eq!(u16::from_le_bytes([boot[0x13], boot[0x14]]), 1440, "total_sectors");
+        assert_eq!(boot[0x15], 0xF9, "media_descriptor");
+        assert_eq!(u16::from_le_bytes([boot[0x16], boot[0x17]]), 3, "sectors_per_fat");
+        assert_eq!(u16::from_le_bytes([boot[0x18], boot[0x19]]), 9, "sectors_per_track");
+        assert_eq!(u16::from_le_bytes([boot[0x1A], boot[0x1B]]), 2, "heads");
+        assert_eq!(&boot[0x36..=0x3D], b"FAT12   ");
+        assert_eq!(boot[510], 0x55);
+        assert_eq!(boot[511], 0xAA);
+
+        // 2. FAT1 (T00 H0 S2..S4) and FAT2 (T00 H0 S5..S7)
+        for fat_offset in 0..3u8 {
+            let mut fat1 = [0xAAu8; 512];
+            let mut fat2 = [0xAAu8; 512];
+            generate_sector_payload(PresetProfile::Pc35Dd, 0, 0, 2 + fat_offset, FsInitMode::OsReady, &mut fat1);
+            generate_sector_payload(PresetProfile::Pc35Dd, 0, 0, 5 + fat_offset, FsInitMode::OsReady, &mut fat2);
+
+            assert_eq!(fat1, fat2, "FAT2 sector {} must mirror FAT1", fat_offset);
+            if fat_offset == 0 {
+                assert_eq!(&fat1[0..3], &[0xF9, 0xFF, 0xFF], "FAT media descriptor header");
+                assert!(fat1[3..].iter().all(|&b| b == 0x00), "FAT first sector remainder must be 0x00");
+            } else {
+                assert!(fat1.iter().all(|&b| b == 0x00), "FAT continuation sector {} must be 0x00", fat_offset);
+            }
+        }
+
+        // 3. Root Directory on Head 0 (T00 H0 S8..S9)
+        let mut root_s8 = [0xAAu8; 512];
+        generate_sector_payload(PresetProfile::Pc35Dd, 0, 0, 8, FsInitMode::OsReady, &mut root_s8);
+        assert_eq!(&root_s8[0..11], b"720K       ");
+        assert_eq!(root_s8[11], 0x08);
+        assert!(root_s8[12..].iter().all(|&b| b == 0x00));
+
+        let mut root_s9 = [0xAAu8; 512];
+        generate_sector_payload(PresetProfile::Pc35Dd, 0, 0, 9, FsInitMode::OsReady, &mut root_s9);
+        assert!(root_s9.iter().all(|&b| b == 0x00), "T00 H0 S9 (Root Dir) must be all 0x00");
+
+        // 4. Root Directory overflow on Head 1 (T00 H1 S1..S5) — must be clean 0x00 (no H0 mirror, no boot sig, no noise)
+        for sec_id in 1..=5u8 {
+            let mut h1_root = [0xAAu8; 512];
+            generate_sector_payload(PresetProfile::Pc35Dd, 0, 1, sec_id, FsInitMode::OsReady, &mut h1_root);
+            assert!(
+                h1_root.iter().all(|&b| b == 0x00),
+                "T00 H1 S{} (Root Dir overflow) must be filled with 0x00",
+                sec_id
+            );
+            assert_ne!(h1_root, boot, "T00 H1 S{} must never mirror T00 H0 boot sector", sec_id);
+        }
+
+        // 5. Data sectors on Track 0 Head 1 (T00 H1 S6..S9) — clean 0x00 in OsReady mode
+        for sec_id in 6..=9u8 {
+            let mut h1_data = [0xAAu8; 512];
+            generate_sector_payload(PresetProfile::Pc35Dd, 0, 1, sec_id, FsInitMode::OsReady, &mut h1_data);
+            assert!(
+                h1_data.iter().all(|&b| b == 0x00),
+                "T00 H1 S{} (Data sector) must be clean 0x00",
+                sec_id
+            );
+        }
     }
 
     #[test]
