@@ -6,7 +6,7 @@
  *   - Pauline FPGA Rev_A register map & write-capable floppy_dumper.vhd / floppy_dma_master.vhd
  *
  * Build static ARM binary (compatible with both armel and armhf rootfs):
- *   arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -static main_udp.c lz4.c -o pauline_udp -lpthread
+ *   arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -static main_udp.c lz4.c fb0_ui.c -o pauline_udp -lpthread
  */
 
 #define _GNU_SOURCE
@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "lz4.h"
+#include "fb0_ui.h"
 
 /* ============================================================================
  * Wire Protocol Constants (must match src/backend/pauline.rs)
@@ -287,10 +288,30 @@ typedef struct {
     size_t rd_raw_cap;
     uint8_t *rd_comp_buf;
     size_t rd_comp_cap;
+
+    /* Live OLED (/dev/fb0) telemetry state */
+    int listen_port;
+    float last_rpm;
+    uint16_t last_bitrate_kbps;
 } pauline_daemon_t;
 
 static volatile sig_atomic_t g_running = 1;
 static pauline_daemon_t g_ctx;
+
+static void ui_push(const pauline_daemon_t *ctx, fb0_action_t action, bool force) {
+    if (!ctx || !ctx->hw_acquired) {
+        return;
+    }
+    fb0_telemetry_t t;
+    t.port = ctx->listen_port;
+    t.track = ctx->cur_track;
+    t.head = ctx->side;
+    t.motor_on = ctx->motor_on != 0;
+    t.rpm = ctx->motor_on ? ctx->last_rpm : 0.0f;
+    t.action = action;
+    t.bitrate_kbps = ctx->last_bitrate_kbps;
+    fb0_ui_update(&t, force);
+}
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -352,6 +373,7 @@ static void hw_deselect_all(pauline_daemon_t *ctx) {
     ctx->regs->floppy_ctrl_control &= ~0x3Fu;
     ctx->motor_on = 0;
     ctx->drive_selected = 0;
+    ctx->last_rpm = 0.0f;
 }
 
 static void hw_panic_reset(pauline_daemon_t *ctx) {
@@ -555,6 +577,10 @@ static int acquire_hardware(pauline_daemon_t *ctx) {
     ctx->last_client_activity_ms = monotonic_ms();
     ctx->last_activity_us = monotonic_us();
 
+    if (fb0_ui_init(ctx->listen_port)) {
+        ui_push(ctx, FB0_ACT_IDLE, true);
+    }
+
     if (ctx->coexist_mode) {
         fprintf(stderr, "[pauline_udp] Coexist: hardware acquired in %llu ms.\n",
                 (unsigned long long)(ctx->last_client_activity_ms - t0_ms));
@@ -593,6 +619,7 @@ static void release_hardware(pauline_daemon_t *ctx) {
     }
 
     ctx->hw_acquired = false;
+    fb0_ui_close();
 
     if (ctx->coexist_mode) {
         if (run_shell_cmd("pidof pauline >/dev/null 2>&1") != 0) {
@@ -692,6 +719,8 @@ static void handle_read_flux(
         buf_bytes = (uint32_t)(ctx->ddr_buf_size & ~511u);
     }
 
+    ui_push(ctx, FB0_ACT_READ, true);
+
     hw_stop_dumper(ctx);
     ctx->regs->dump_timeout_value = 2000u * 1000u; /* 2s */
     ctx->regs->dump_delay_value = 0u;
@@ -725,6 +754,7 @@ static void handle_read_flux(
     hw_stop_dumper(ctx);
 
     if (timed_out || (done_flags & (1u << 5))) {
+        ui_push(ctx, FB0_ACT_IDLE, true);
         send_std_reply(sock, peer, seq, CMD_READ_FLUX, STATUS_ERR_TIMEOUT, 0);
         return;
     }
@@ -740,6 +770,11 @@ static void handle_read_flux(
     uint32_t delta = 0;
     uint32_t tick_pos = 0;
     int prev_index = 0;
+    uint32_t first_idx_tick = 0;
+    uint32_t last_idx_tick = 0;
+    uint32_t idx_count = 0;
+    uint32_t cnt_hd = 0;
+    uint32_t cnt_dd = 0;
 
     for (uint32_t w = 0; w < num_words && out < end; w++) {
         uint32_t word = ctx->ddr_buf[w];
@@ -747,6 +782,11 @@ static void handle_read_flux(
         int cur_index = (int)((word >> 16) & 0x0001u);
 
         if (cur_index && !prev_index) {
+            if (idx_count == 0) {
+                first_idx_tick = tick_pos;
+            }
+            last_idx_tick = tick_pos;
+            idx_count++;
             if (out + 5 <= end) {
                 *out++ = FLUX_OP_INDEX;
                 wr_u32_le(out, tick_pos);
@@ -763,6 +803,11 @@ static void handle_read_flux(
                 delta++;
                 tick_pos++;
                 if (fast_bits & (1u << b)) {
+                    if (delta >= 70u && delta <= 145u) {
+                        cnt_hd++;
+                    } else if (delta >= 155u && delta <= 260u) {
+                        cnt_dd++;
+                    }
                     emit_delta(&out, end, delta);
                     delta = 0;
                 }
@@ -772,6 +817,17 @@ static void handle_read_flux(
     *out++ = FLUX_OP_END;
     uint32_t raw_len = (uint32_t)(out - ctx->rd_raw_buf);
 
+    if (idx_count >= 2 && last_idx_tick > first_idx_tick) {
+        double avg_ticks = (double)(last_idx_tick - first_idx_tick) / (double)(idx_count - 1u);
+        double rpm = ((double)PAULINE_SAMPLE_FREQ_HZ * 60.0) / avg_ticks;
+        if (rpm >= 50.0 && rpm <= 999.9) {
+            ctx->last_rpm = (float)rpm;
+        }
+    }
+    if ((cnt_hd + cnt_dd) >= 64u) {
+        ctx->last_bitrate_kbps = (cnt_hd > cnt_dd) ? 500u : 250u;
+    }
+
     int comp_len = LZ4_compress_default(
         (const char *)ctx->rd_raw_buf,
         (char *)ctx->rd_comp_buf,
@@ -779,6 +835,7 @@ static void handle_read_flux(
         (int)ctx->rd_comp_cap
     );
     if (comp_len <= 0) {
+        ui_push(ctx, FB0_ACT_IDLE, true);
         send_std_reply(sock, peer, seq, CMD_READ_FLUX, STATUS_ERR_LZ4, 0);
         return;
     }
@@ -814,6 +871,7 @@ static void handle_read_flux(
             usleep(50);
         }
     }
+    ui_push(ctx, FB0_ACT_IDLE, true);
 }
 
 /* ============================================================================
@@ -1105,8 +1163,10 @@ static void handle_write_flux(
         }
         __sync_synchronize();
 
+        ui_push(ctx, FB0_ACT_ERASE, true);
         uint32_t dur_us = 0;
         uint8_t st = execute_ddr_write_dma(ctx, buf_bytes, 0, 0, &dur_us);
+        ui_push(ctx, FB0_ACT_IDLE, true);
         send_and_cache_write_reply(ctx, sock, peer, seq, session_id, st, 0, dur_us);
         return;
     }
@@ -1138,33 +1198,44 @@ static void handle_write_flux(
         return;
     }
 
-    /* Pass 1: Compute total 50 MHz ticks and transition count */
+    /* Pass 1: Compute total 50 MHz ticks, transition count, and bitrate hint */
     uint64_t total_ticks = 0;
     uint32_t transitions = 0;
+    uint32_t wr_cnt_hd = 0;
+    uint32_t wr_cnt_dd = 0;
     size_t pos = 0;
     while (pos < (size_t)dec_len) {
         uint8_t op = ctx->wr_raw_buf[pos++];
+        uint32_t d = 0;
         if (op == FLUX_OP_END) {
             break;
         } else if (op >= 1u && op <= 249u) {
-            total_ticks += op;
-            transitions++;
+            d = op;
         } else if (op == FLUX_OP_DELTA_U16) {
             if (pos + 2 > (size_t)dec_len) break;
-            total_ticks += rd_u16_le(&ctx->wr_raw_buf[pos]);
+            d = rd_u16_le(&ctx->wr_raw_buf[pos]);
             pos += 2;
-            transitions++;
         } else if (op == FLUX_OP_DELTA_U32) {
             if (pos + 4 > (size_t)dec_len) break;
-            total_ticks += rd_u32_le(&ctx->wr_raw_buf[pos]);
+            d = rd_u32_le(&ctx->wr_raw_buf[pos]);
             pos += 4;
-            transitions++;
         } else if (op == FLUX_OP_INDEX) {
             if (pos + 4 > (size_t)dec_len) break;
             pos += 4;
+            continue;
         } else {
             break;
         }
+        total_ticks += d;
+        transitions++;
+        if (d >= 70u && d <= 145u) {
+            wr_cnt_hd++;
+        } else if (d >= 155u && d <= 260u) {
+            wr_cnt_dd++;
+        }
+    }
+    if ((wr_cnt_hd + wr_cnt_dd) >= 64u) {
+        ctx->last_bitrate_kbps = (wr_cnt_hd > wr_cnt_dd) ? 500u : 250u;
     }
 
     if (transitions == 0 || total_ticks == 0) {
@@ -1246,10 +1317,12 @@ static void handle_write_flux(
     }
     __sync_synchronize();
 
+    ui_push(ctx, FB0_ACT_WRITE, true);
     uint32_t dur_us = 0;
     uint8_t st = execute_ddr_write_dma(
         ctx, buf_bytes, cue_at_index != 0, terminate_at_index != 0, &dur_us
     );
+    ui_push(ctx, FB0_ACT_IDLE, true);
     send_and_cache_write_reply(ctx, sock, peer, seq, session_id, st, transitions, dur_us);
 }
 
@@ -1332,6 +1405,7 @@ int main(int argc, char **argv) {
     g_ctx.mem_fd = -1;
     g_ctx.coexist_mode = coexist_mode;
     g_ctx.hw_acquired = false;
+    g_ctx.listen_port = port;
 
     if (!g_ctx.coexist_mode) {
         if (acquire_hardware(&g_ctx) != 0) {
@@ -1492,6 +1566,7 @@ int main(int argc, char **argv) {
 
         if (opcode == CMD_PANIC_RESET) {
             hw_panic_reset(&g_ctx);
+            ui_push(&g_ctx, FB0_ACT_IDLE, true);
             send_std_reply(sock, &peer, seq, opcode, STATUS_OK, 0);
             continue;
         }
@@ -1536,6 +1611,7 @@ int main(int argc, char **argv) {
                 }
                 g_ctx.drive_selected = 1;
                 hw_apply_drive_lines(&g_ctx);
+                ui_push(&g_ctx, FB0_ACT_IDLE, false);
                 send_std_reply(sock, &peer, seq, opcode, STATUS_OK, 0);
                 break;
 
@@ -1552,6 +1628,7 @@ int main(int argc, char **argv) {
                     /* Explicitly deselect all drives (DRIVE SELECT inactive, MOTOR=0, WGATE=0) */
                     hw_deselect_all(&g_ctx);
                 }
+                ui_push(&g_ctx, FB0_ACT_IDLE, true);
                 send_std_reply(sock, &peer, seq, opcode, STATUS_OK, g_ctx.motor_on);
                 break;
 
@@ -1560,10 +1637,12 @@ int main(int argc, char **argv) {
                 if (!was_selected) {
                     hw_apply_drive_lines(&g_ctx);
                 }
+                ui_push(&g_ctx, FB0_ACT_SEEK, true);
                 uint8_t trk00 = (uint8_t)hw_recalibrate(&g_ctx);
                 if (!was_selected && !g_ctx.motor_on) {
                     hw_deselect_all(&g_ctx);
                 }
+                ui_push(&g_ctx, FB0_ACT_IDLE, true);
                 send_std_reply(sock, &peer, seq, opcode, STATUS_OK, trk00);
                 break;
             }
@@ -1578,10 +1657,12 @@ int main(int argc, char **argv) {
                     if (!was_selected) {
                         hw_apply_drive_lines(&g_ctx);
                     }
+                    ui_push(&g_ctx, FB0_ACT_SEEK, true);
                     uint8_t trk00 = (uint8_t)hw_seek_track(&g_ctx, payload[0]);
                     if (!was_selected && !g_ctx.motor_on) {
                         hw_deselect_all(&g_ctx);
                     }
+                    ui_push(&g_ctx, FB0_ACT_IDLE, true);
                     send_std_reply(sock, &peer, seq, opcode, STATUS_OK, trk00);
                 }
                 break;

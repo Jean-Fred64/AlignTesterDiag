@@ -5,7 +5,7 @@ Démon ARM bas niveau exposant un pont Ethernet UDP (port `9000`, magic `0x504C4
 ## Compilation croisée ARM statique
 
 ```bash
-arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -static main_udp.c lz4.c -o pauline_udp -lpthread
+arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -static main_udp.c lz4.c fb0_ui.c -o pauline_udp -lpthread
 ```
 
 > Le binaire statique fonctionne indifféremment sur un rootfs `armel` ou `armhf` sans dépendance dynamique.
